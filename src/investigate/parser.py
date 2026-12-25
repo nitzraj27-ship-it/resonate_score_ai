@@ -19,22 +19,76 @@ _HEADER_RE = re.compile(
 
 _NONE_FOUND_RE = re.compile(r"^\s*(none found|n/a|none|nothing found)\.?\s*$", re.IGNORECASE)
 
-_CODE_FENCE_RE = re.compile(r"```(?:kotlin)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+# Greedy (.*), not lazy (.*?): matches to the LAST closing fence in the
+# section, not the first. An independent security review found the
+# original lazy version silently truncated the reconstructed function the
+# moment its body legitimately contained any triple-backtick of its own
+# (e.g. a Kotlin raw string documenting a markdown code sample) -- the
+# lazy match stopped at that inner fence, producing a broken code
+# fragment with no error, which then looked like "the AI failed to
+# reconstruct the logic" in the report when the real cause was this
+# parsing bug. Greedy matching to the last fence handles the common case
+# correctly, since the model is instructed to close the block with a
+# single final fence.
+_CODE_FENCE_RE = re.compile(r"```(?:kotlin)?\s*\n(.*)```", re.DOTALL | re.IGNORECASE)
+
+# Strips a leading fence marker from a fallback (unclosed-fence) section
+# body, so it doesn't still look like the start of a code fence once
+# report.py wraps it in its own ```kotlin ... ``` block.
+_LEADING_FENCE_MARKER_RE = re.compile(r"^```[a-zA-Z]*[ \t]*\n?")
 
 
 def _split_sections(text: str) -> dict:
-    """Returns {SECTION_NAME: section_body_text} for whichever headers were
-    found. Sections not present in the text are simply absent from the
-    dict (callers treat missing == "nothing found").
+    """Returns {SECTION_NAME: [body_text, ...]} -- a list per section,
+    because a confused/malformed response can repeat the same header more
+    than once, and every occurrence is preserved here. An earlier version
+    returned a single body per name (last occurrence silently overwriting
+    any earlier one); an independent security review found this could
+    make a genuinely-found secret vanish without a trace if the model's
+    response repeated "## SECRETS" later (e.g. second-guessing itself).
+    Callers decide how to recombine multiple occurrences per section (see
+    _merge_list_section / _merge_scalar_section below). Sections not
+    present in the text are simply absent from the dict.
     """
     matches = list(_HEADER_RE.finditer(text))
-    sections: dict[str, str] = {}
+    sections: dict[str, list[str]] = {}
     for i, m in enumerate(matches):
         name = m.group(1).upper()
         start = m.end()
         end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
-        sections[name] = text[start:end].strip()
+        sections.setdefault(name, []).append(text[start:end].strip())
     return sections
+
+
+def _merge_list_section(bodies: list[str]) -> str:
+    """For list-shaped sections (SECRETS, CLASSES_TRACED): concatenate
+    every substantive occurrence instead of keeping only the last, so a
+    bullet reported in one occurrence isn't silently lost if a later
+    occurrence of the same header says "None found" or lists something
+    else. If every occurrence is empty/"None found", returns the last one
+    (so downstream code sees a normal "nothing found" case, not an
+    arbitrary earlier duplicate).
+    """
+    if not bodies:
+        return ""
+    substantive = [b for b in bodies if not _is_empty(b)]
+    if not substantive:
+        return bodies[-1]
+    return "\n".join(substantive)
+
+
+def _merge_scalar_section(bodies: list[str]) -> str:
+    """For singular sections (RECONSTRUCTED_FUNCTION, CONFIDENCE_NOTES):
+    concatenating doesn't make sense (e.g. two code blocks), so this
+    prefers the first substantive occurrence, falling back to the very
+    first occurrence if every one of them is empty/"None found".
+    """
+    if not bodies:
+        return ""
+    for b in bodies:
+        if not _is_empty(b):
+            return b
+    return bodies[0]
 
 
 def _is_empty(section_text: str) -> bool:
@@ -113,9 +167,15 @@ def _parse_function(section_text: str) -> str:
     fence_match = _CODE_FENCE_RE.search(section_text)
     if fence_match:
         return fence_match.group(1).strip()
-    # No fenced block -- fall back to the raw section text, since some
-    # models may not wrap it in a code fence despite instructions.
-    return section_text.strip()
+    # No complete fenced block -- fall back to the raw section text,
+    # since some models may not wrap it in a code fence despite
+    # instructions, or the response may have been cut off (e.g. a
+    # max-tokens boundary) before the closing fence. Strip a leading
+    # fence marker if one is present, so the fallback doesn't still look
+    # like the start of a fence once report.py wraps it in its own.
+    text = section_text.strip()
+    text = _LEADING_FENCE_MARKER_RE.sub("", text, count=1)
+    return text.strip()
 
 
 def parse_investigation_response(raw_response: str) -> InvestigationResult:
@@ -137,13 +197,20 @@ def parse_investigation_response(raw_response: str) -> InvestigationResult:
             "response may be malformed or the provider may have failed."
         )
 
-    secrets = _parse_secrets(sections.get("SECRETS", ""))
-    reconstructed_function = _parse_function(sections.get("RECONSTRUCTED_FUNCTION", ""))
-    classes_traced = _parse_classes(sections.get("CLASSES_TRACED", ""))
+    secrets_text = _merge_list_section(sections.get("SECRETS", []))
+    function_text = _merge_scalar_section(sections.get("RECONSTRUCTED_FUNCTION", []))
+    classes_text = _merge_list_section(sections.get("CLASSES_TRACED", []))
+    confidence_text = _merge_scalar_section(sections.get("CONFIDENCE_NOTES", []))
+
+    secrets = _parse_secrets(secrets_text)
+    reconstructed_function = _parse_function(function_text)
+    classes_traced = _parse_classes(classes_text)
+    confidence_notes = "" if _is_empty(confidence_text) else confidence_text.strip()
 
     return InvestigationResult(
         secrets=secrets,
         reconstructed_function=reconstructed_function,
         classes_traced=classes_traced,
         raw_response=raw_response,
+        confidence_notes=confidence_notes,
     )

@@ -98,6 +98,57 @@ class SandboxScoreTests(unittest.TestCase):
         self.assertEqual(result.matches, 0)
         self.assertIsNotNone(result.error)
 
+    def test_runaway_print_loop_is_capped_not_left_to_grow_host_memory(self):
+        # Regression test for a real finding from an independent security
+        # review: a tight print loop in AI-generated code was shown to
+        # grow the HOST orchestrator process's own memory by several GB
+        # before the run timeout, because plain communicate() buffers
+        # stdout with no cap. This must now be caught by the output-size
+        # cap, well before the 10s run timeout, and reported as a clean,
+        # specific error rather than a hang or a host-side crash.
+        flood_kt = """
+        fun solve(input: Int): Int {
+            val chunk = "A".repeat(1_000_000)
+            while (true) { println(chunk) }
+        }
+        """
+        start = time.time()
+        result = sandbox_score(flood_kt, ORACLE_PATH, [1])
+        elapsed = time.time() - start
+        self.assertTrue(result.compiled)
+        self.assertEqual(result.matches, 0)
+        self.assertIsNotNone(result.error)
+        self.assertIn("bytes of combined stdout/stderr", result.error)
+        self.assertLess(
+            elapsed, 20, "the output cap should trigger well before the run timeout"
+        )
+
+    def test_stray_print_does_not_desync_an_otherwise_correct_function(self):
+        # Regression test for a real finding from an independent security
+        # review: with plain positional line-matching, ANY incidental
+        # extra output line (a stray debug println left in by the AI,
+        # very plausible for LLM-generated code) shifts every subsequent
+        # comparison by one, so an otherwise-correct reconstruction
+        # scores as almost entirely wrong. The indexed result-tag
+        # protocol must make this a non-issue: the stray line is simply
+        # not a tagged result line and is ignored.
+        correct_with_stray_print_kt = """
+        fun solve(input: Int): Int {
+            if (input == 0) println("debug: handling zero")
+            if (input < 0) return -input * 2
+            return input * input + 3
+        }
+        """
+        result = sandbox_score(correct_with_stray_print_kt, ORACLE_PATH, INPUT_RANGE)
+        self.assertTrue(result.compiled)
+        self.assertEqual(
+            result.matches,
+            result.total,
+            "a stray non-tagged println must not desync scoring of a "
+            "correct reconstruction",
+        )
+        self.assertEqual(result.mismatches, [])
+
     def test_network_access_attempt_does_not_succeed(self):
         # A snippet that tries to open a socket. Under network-namespace
         # isolation this should fail fast (no route to host) rather than

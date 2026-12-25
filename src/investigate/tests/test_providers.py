@@ -39,7 +39,10 @@ def test_claude_code_provider_success(monkeypatch):
     assert out == "final answer"
     # No --cwd flag -- the real `claude` CLI doesn't support one. Scoping
     # to source_dir is done via the ordinary subprocess working directory.
-    assert captured["cmd"] == ["claude", "-p", "do the thing"]
+    # "--" marks end-of-options so the prompt is never misread as a flag
+    # (defense-in-depth: today the prompt is always a fixed template, but
+    # this is cheap insurance against a future untrusted-prompt caller).
+    assert captured["cmd"] == ["claude", "-p", "--", "do the thing"]
     assert captured["cwd"] == "/src"
 
 

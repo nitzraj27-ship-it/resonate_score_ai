@@ -18,6 +18,7 @@ tests two different things, honestly kept separate:
 """
 from __future__ import annotations
 
+import io
 import subprocess
 import sys
 import unittest
@@ -106,8 +107,15 @@ class MockedSubprocessTests(unittest.TestCase):
     sandbox_score.py's own original test suite."""
 
     def test_run_in_docker_happy_path(self):
+        # run_in_docker now goes through bounded_communicate (a real,
+        # un-mocked function that reads proc.stdin/stdout/stderr via
+        # ordinary file-like calls), so the fake process needs real
+        # file-like streams, not a mocked .communicate().
         fake_proc = mock.Mock()
-        fake_proc.communicate.return_value = ("42\n", "")
+        fake_proc.stdin = io.StringIO()
+        fake_proc.stdout = io.StringIO("42\n")
+        fake_proc.stderr = io.StringIO("")
+        fake_proc.wait.return_value = None
         fake_proc.returncode = 0
 
         with mock.patch.object(docker_backend.subprocess, "Popen", return_value=fake_proc) as popen:
@@ -116,7 +124,9 @@ class MockedSubprocessTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "42\n")
         self.assertFalse(result.timed_out)
-        # stdin/stdout/stderr must actually be piped, or communicate() couldn't work
+        self.assertFalse(result.truncated)
+        # stdin/stdout/stderr must actually be piped, or bounded_communicate
+        # couldn't work
         _, kwargs = popen.call_args
         self.assertEqual(kwargs["stdin"], subprocess.PIPE)
         self.assertEqual(kwargs["stdout"], subprocess.PIPE)
@@ -124,9 +134,12 @@ class MockedSubprocessTests(unittest.TestCase):
 
     def test_run_in_docker_timeout_force_kills_container_by_name(self):
         fake_proc = mock.Mock()
-        fake_proc.communicate.side_effect = [
+        fake_proc.stdin = io.StringIO()
+        fake_proc.stdout = io.StringIO("")
+        fake_proc.stderr = io.StringIO("")
+        fake_proc.wait.side_effect = [
             subprocess.TimeoutExpired(cmd="docker run ...", timeout=10),
-            ("", ""),
+            None,
         ]
 
         kill_calls = []
@@ -140,11 +153,35 @@ class MockedSubprocessTests(unittest.TestCase):
             result = docker_backend.run_in_docker("/usr/bin/docker", "/tmp/out.jar", "5\n", 10)
 
         self.assertTrue(result.timed_out)
+        self.assertFalse(result.truncated)
         self.assertEqual(len(kill_calls), 1)
         self.assertEqual(kill_calls[0][:2], ["/usr/bin/docker", "kill"])
         # the killed container name must be the same one `docker run` was
         # actually given -- not a hardcoded or mismatched name
         self.assertTrue(kill_calls[0][2].startswith("resonate_score_ai_"))
+
+    def test_run_in_docker_truncates_runaway_output(self):
+        fake_proc = mock.Mock()
+        fake_proc.stdin = io.StringIO()
+        fake_proc.stdout = io.StringIO("A" * 5000)
+        fake_proc.stderr = io.StringIO("")
+        fake_proc.wait.return_value = None
+
+        kill_calls = []
+
+        def fake_run(cmd, **kwargs):
+            kill_calls.append(cmd)
+            return mock.Mock(returncode=0)
+
+        with mock.patch.object(docker_backend.subprocess, "Popen", return_value=fake_proc), \
+             mock.patch.object(docker_backend.subprocess, "run", side_effect=fake_run):
+            result = docker_backend.run_in_docker(
+                "/usr/bin/docker", "/tmp/out.jar", "5\n", 10, max_output_bytes=100
+            )
+
+        self.assertTrue(result.truncated)
+        self.assertFalse(result.timed_out)
+        self.assertEqual(len(kill_calls), 1, "a truncated run must still force-kill the container")
 
     def test_ensure_image_pulls_when_not_present_locally(self):
         inspect_result = mock.Mock(returncode=1)

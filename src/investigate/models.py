@@ -28,6 +28,17 @@ class InvestigationResult:
     reconstructed_function: str  # Kotlin source, one function
     classes_traced: list[TracedClass]
     raw_response: str  # full agent output, for the report/debug
+    # Parsed CONFIDENCE_NOTES section (added after an independent review
+    # found report.py was instead doing its own unanchored substring
+    # search over the whole raw_response, which could lock onto the
+    # wrong occurrence of the text "CONFIDENCE_NOTES" -- e.g. if the
+    # model's own free-form exploration narrative happened to mention
+    # that string before the real structured sections -- and dump
+    # everything after it, including the other sections' raw markup,
+    # into this field. Parsing it once here, the same way every other
+    # section is parsed, removes that whole class of bug. Defaulted so
+    # existing positional/keyword construction elsewhere is unaffected.
+    confidence_notes: str = ""
 
 
 class InvestigationError(Exception):

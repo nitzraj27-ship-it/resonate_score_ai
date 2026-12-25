@@ -69,6 +69,8 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
+from ._io_limits import DEFAULT_MAX_OUTPUT_BYTES, bounded_communicate
+
 DOCKER_IMAGE = "eclipse-temurin:17-jre-alpine"
 
 DOCKER_INFO_TIMEOUT_SECS = 5
@@ -184,13 +186,21 @@ def build_docker_run_command(
 
 
 class DockerRunResult:
-    __slots__ = ("returncode", "stdout", "stderr", "timed_out")
+    __slots__ = ("returncode", "stdout", "stderr", "timed_out", "truncated")
 
-    def __init__(self, returncode: int, stdout: str, stderr: str, timed_out: bool):
+    def __init__(
+        self,
+        returncode: int,
+        stdout: str,
+        stderr: str,
+        timed_out: bool,
+        truncated: bool = False,
+    ):
         self.returncode = returncode
         self.stdout = stdout
         self.stderr = stderr
         self.timed_out = timed_out
+        self.truncated = truncated
 
 
 def run_in_docker(
@@ -199,13 +209,18 @@ def run_in_docker(
     stdin_payload: str,
     timeout_secs: int,
     image: str = DOCKER_IMAGE,
+    max_output_bytes: int = DEFAULT_MAX_OUTPUT_BYTES,
 ) -> DockerRunResult:
     """Runs the compiled jar inside a locked-down, single-use container.
     Mirrors sandbox_score._compile_and_run's timeout/kill contract: on
     timeout, force-kills the container (not just the local process -- the
     local `docker run` process is just a client; killing it alone would
     leave the container running) and returns timed_out=True rather than
-    raising.
+    raising. Output is captured via bounded_communicate, which caps the
+    combined stdout+stderr this (host) process buffers, independent of
+    the container's own --memory limit -- see _io_limits.py for why: a
+    container's memory cgroup bounds what the process inside it can use,
+    not how much of its stdout this host-side client reads into memory.
     """
     container_name = f"resonate_score_ai_{uuid.uuid4().hex[:12]}"
     cmd = build_docker_run_command(docker_path, jar_path, container_name, image)
@@ -217,20 +232,17 @@ def run_in_docker(
         stderr=subprocess.PIPE,
         text=True,
     )
-    try:
-        stdout, stderr = proc.communicate(input=stdin_payload, timeout=timeout_secs)
-        return DockerRunResult(proc.returncode, stdout, stderr, timed_out=False)
-    except subprocess.TimeoutExpired:
+    result = bounded_communicate(proc, stdin_payload, timeout_secs, max_output_bytes)
+    if result.timed_out or result.truncated:
         _force_kill_container(docker_path, container_name)
         try:
-            stdout, stderr = proc.communicate(timeout=DOCKER_KILL_TIMEOUT_SECS)
+            proc.wait(timeout=DOCKER_KILL_TIMEOUT_SECS)
         except Exception:
-            stdout, stderr = "", ""
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        return DockerRunResult(-1, stdout or "", stderr or "", timed_out=True)
+            pass
+        return DockerRunResult(
+            -1, result.stdout, result.stderr, timed_out=result.timed_out, truncated=result.truncated
+        )
+    return DockerRunResult(proc.returncode, result.stdout, result.stderr, timed_out=False)
 
 
 def _force_kill_container(docker_path: str, container_name: str) -> None:
