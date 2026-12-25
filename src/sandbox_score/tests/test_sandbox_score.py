@@ -162,5 +162,59 @@ class SandboxScoreNoCompilerFallbackTest(unittest.TestCase):
         self.assertIn("kotlinc not found", result.error)
 
 
+@unittest.skipUnless(_have_kotlinc(), "kotlinc not available in this environment")
+class BackendSelectionTests(unittest.TestCase):
+    """Real environment, real kotlinc/run -- no mocking. This repo's own
+    build sandbox has the `docker` binary but no reachable daemon (see
+    docs/05_docker_backend_REASONING.md), which is exactly the scenario
+    "auto" mode exists to handle gracefully."""
+
+    GOOD_KT = """
+    fun solve(input: Int): Int {
+        if (input < 0) return -input * 2
+        return input * input + 3
+    }
+    """
+
+    def setUp(self):
+        self._orig_backend = os.environ.get("SANDBOX_SCORE_BACKEND")
+
+    def tearDown(self):
+        if self._orig_backend is None:
+            os.environ.pop("SANDBOX_SCORE_BACKEND", None)
+        else:
+            os.environ["SANDBOX_SCORE_BACKEND"] = self._orig_backend
+
+    def test_auto_falls_back_to_unshare_when_docker_unusable(self):
+        os.environ.pop("SANDBOX_SCORE_BACKEND", None)  # "auto"
+        result = sandbox_score(self.GOOD_KT, ORACLE_PATH, INPUT_RANGE)
+        self.assertTrue(result.compiled)
+        self.assertEqual(result.matches, result.total)
+        self.assertEqual(
+            result.isolation,
+            "unshare",
+            "expected auto mode to fall back to the unshare backend in "
+            "this environment (no reachable Docker daemon); if this now "
+            "fails because a daemon IS reachable, that's a real change "
+            "in the environment, not a bug",
+        )
+
+    def test_forcing_unshare_backend_works_and_reports_itself(self):
+        os.environ["SANDBOX_SCORE_BACKEND"] = "unshare"
+        result = sandbox_score(self.GOOD_KT, ORACLE_PATH, INPUT_RANGE)
+        self.assertTrue(result.compiled)
+        self.assertEqual(result.isolation, "unshare")
+
+    def test_forcing_docker_backend_fails_cleanly_when_unusable(self):
+        os.environ["SANDBOX_SCORE_BACKEND"] = "docker"
+        result = sandbox_score(self.GOOD_KT, ORACLE_PATH, INPUT_RANGE)
+        # Must not crash or silently fall back -- "docker" is a strict
+        # request, so an honest, specific error is the correct outcome
+        # here, not a quiet retry on another backend.
+        self.assertIsNotNone(result.error)
+        self.assertIn("docker", result.error.lower())
+        self.assertEqual(result.isolation, "none")
+
+
 if __name__ == "__main__":
     unittest.main()

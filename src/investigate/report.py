@@ -40,6 +40,19 @@ def _function_section(investigation: InvestigationResult) -> str:
     return f"```kotlin\n{investigation.reconstructed_function.strip()}\n```\n"
 
 
+_ISOLATION_LABELS = {
+    "docker": "Docker (network: none, filesystem: read-only + noexec tmpfs, caps: dropped)",
+    "unshare": "unshare fallback (network: isolated; filesystem writes NOT blocked -- see docs)",
+    "none": "none (no sandboxed run step was reached)",
+}
+
+
+def _isolation_line(score) -> str:
+    isolation = getattr(score, "isolation", None) or "none"
+    label = _ISOLATION_LABELS.get(isolation, isolation)
+    return f"**Isolation:** {label}\n"
+
+
 def _score_section(score) -> str:
     lines = []
     if not getattr(score, "compiled", False):
@@ -49,6 +62,7 @@ def _score_section(score) -> str:
         lines.append("Score: 0 (reconstructed function could not be verified)")
         return "\n".join(lines) + "\n"
 
+    lines.append(_isolation_line(score))
     total = getattr(score, "total", 0)
     matches = getattr(score, "matches", 0)
     pct = (matches / total * 100) if total else 0.0

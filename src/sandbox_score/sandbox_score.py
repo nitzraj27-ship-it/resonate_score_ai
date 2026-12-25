@@ -31,6 +31,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
+from . import docker_backend
+
 # --------------------------------------------------------------------------
 # Public result type
 # --------------------------------------------------------------------------
@@ -43,6 +45,15 @@ class ScoreResult:
     mismatches: list[tuple]  # (input, expected, got), capped at ~20
     compiled: bool
     error: Optional[str] = None
+    # "docker" or "unshare" -- which isolation backend actually ran the
+    # untrusted code this time. Not part of the original contract fields,
+    # but every existing consumer (generate_report included) only reads
+    # the fields above via getattr, so adding this is additive-only and
+    # never breaks callers that don't know about it.
+    # Default "none": no sandboxed run step was reached at all (e.g. the
+    # oracle failed to load, or kotlinc itself is missing) -- "unshare" or
+    # "docker" is only set once a run step actually happened.
+    isolation: str = "none"
 
 
 # --------------------------------------------------------------------------
@@ -75,6 +86,13 @@ SANDBOX_UID = 65534  # "nobody" on virtually every Linux distro
 SANDBOX_GID = 65534  # "nogroup" / "nobody"
 
 ERROR_SENTINEL = "__SANDBOX_SCORE_ERROR__"
+
+# "auto" (default): use Docker when a real daemon is reachable, else fall
+# back to the unshare-based isolation. "docker" / "unshare": force one
+# backend; "docker" raises a clear, honest error instead of silently
+# falling back if Docker turns out not to be usable -- useful for CI/tests
+# that want to assert Docker was really used.
+BACKEND_ENV_VAR = "SANDBOX_SCORE_BACKEND"
 
 _DRIVER_TEMPLATE = """
 import java.io.BufferedReader
@@ -353,72 +371,15 @@ def _compile_and_run(
     except Exception:
         pass
 
-    run_cmd = _build_run_command(str(jar_path), kotlinc_path)
     stdin_payload = "\n".join(str(x) for x in inputs) + "\n"
 
-    try:
-        proc = subprocess.Popen(
-            run_cmd,
-            cwd=sandbox_dir,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            preexec_fn=_drop_privileges_and_limit_resources,
-            start_new_session=True,  # own process group, for group-kill on timeout
-            env={
-                "PATH": "/usr/bin:/bin",
-                "HOME": sandbox_dir,
-                "JAVA_TOOL_OPTIONS": "",
-                "_JAVA_OPTIONS": "",
-            },
-        )
-    except Exception as exc:
-        return ScoreResult(
-            total=total,
-            matches=0,
-            mismatches=[],
-            compiled=True,
-            error=f"failed to execute sandboxed run: {exc}",
-        )
-
-    try:
-        stdout, stderr = proc.communicate(input=stdin_payload, timeout=RUN_TIMEOUT_SECS)
-        returncode = proc.returncode
-    except subprocess.TimeoutExpired:
-        _kill_process_group(proc)
-        try:
-            proc.communicate(timeout=2)
-        except Exception:
-            pass
-        return ScoreResult(
-            total=total,
-            matches=0,
-            mismatches=[],
-            compiled=True,
-            error=(
-                f"compiled program did not finish within {RUN_TIMEOUT_SECS}s "
-                "(run timeout -- likely an infinite loop or blocking I/O in "
-                "the generated code); process group was killed"
-            ),
-        )
-    except Exception as exc:
-        _kill_process_group(proc)
-        return ScoreResult(
-            total=total,
-            matches=0,
-            mismatches=[],
-            compiled=True,
-            error=f"error while running sandboxed program: {exc}",
-        )
-
-    class _R:
-        pass
-
-    run_proc = _R()
-    run_proc.returncode = returncode
-    run_proc.stdout = stdout
-    run_proc.stderr = stderr
+    run_result = _execute_run_step(str(jar_path), kotlinc_path, sandbox_dir, stdin_payload)
+    if isinstance(run_result, ScoreResult):
+        # Backend selection itself, or the run step, hit something that's
+        # already a complete, final answer (timeout, exec failure, ...).
+        run_result.total = total
+        return run_result
+    isolation, run_proc = run_result
 
     if run_proc.returncode != 0 and not run_proc.stdout:
         return ScoreResult(
@@ -430,6 +391,7 @@ def _compile_and_run(
                 f"sandboxed run exited with code {run_proc.returncode}: "
                 f"{run_proc.stderr}"
             ),
+            isolation=isolation,
         )
 
     out_lines = run_proc.stdout.splitlines()
@@ -470,7 +432,163 @@ def _compile_and_run(
         mismatches=mismatches,
         compiled=True,
         error=error,
+        isolation=isolation,
     )
+
+
+def _execute_run_step(jar_path: str, kotlinc_path: str, sandbox_dir: str, stdin_payload: str):
+    """Chooses an isolation backend and runs the compiled jar under it.
+
+    Returns either a finished ScoreResult (an early, final answer -- e.g.
+    a timeout, or a forced backend that isn't actually usable) or a tuple
+    (isolation_name, run_proc) where run_proc duck-types a subprocess
+    result (.returncode, .stdout, .stderr) for the scoring code below,
+    which doesn't care which backend produced it.
+
+    Backend choice: SANDBOX_SCORE_BACKEND env var, or "auto" (the
+    default): prefer Docker when a real daemon is reachable and the image
+    can be pulled/found, else fall back to the unshare-based isolation.
+    "docker" forces Docker and fails loudly (not silently falling back)
+    if it isn't actually usable -- for callers (tests, CI) that want to
+    assert Docker really ran. "unshare" forces the fallback, e.g. to
+    reproduce/debug something without Docker in the loop.
+    """
+    requested = os.environ.get(BACKEND_ENV_VAR, "auto").strip().lower()
+
+    use_docker = False
+    docker_path = docker_backend.find_docker()
+    if requested == "docker":
+        if not docker_path or not docker_backend.docker_available(docker_path):
+            return ScoreResult(
+                total=0,
+                matches=0,
+                mismatches=[],
+                compiled=True,
+                error=(
+                    f"{BACKEND_ENV_VAR}=docker was set but Docker isn't usable "
+                    "here (no `docker` binary, or daemon unreachable)"
+                ),
+                isolation="none",
+            )
+        if not docker_backend.ensure_image(docker_path):
+            return ScoreResult(
+                total=0,
+                matches=0,
+                mismatches=[],
+                compiled=True,
+                error=(
+                    f"{BACKEND_ENV_VAR}=docker was set but the sandbox image "
+                    f"({docker_backend.DOCKER_IMAGE}) isn't available locally "
+                    "and couldn't be pulled"
+                ),
+                isolation="none",
+            )
+        use_docker = True
+    elif requested == "unshare":
+        use_docker = False
+    else:  # "auto"
+        use_docker = bool(
+            docker_path
+            and docker_backend.docker_available(docker_path)
+            and docker_backend.ensure_image(docker_path)
+        )
+
+    if use_docker:
+        result = docker_backend.run_in_docker(
+            docker_path, jar_path, stdin_payload, RUN_TIMEOUT_SECS
+        )
+        if result.timed_out:
+            return ScoreResult(
+                total=0,
+                matches=0,
+                mismatches=[],
+                compiled=True,
+                error=(
+                    f"compiled program did not finish within {RUN_TIMEOUT_SECS}s "
+                    "(run timeout -- likely an infinite loop or blocking I/O in "
+                    "the generated code); container was killed"
+                ),
+                isolation="docker",
+            )
+
+        class _R:
+            pass
+
+        run_proc = _R()
+        run_proc.returncode = result.returncode
+        run_proc.stdout = result.stdout
+        run_proc.stderr = result.stderr
+        return ("docker", run_proc)
+
+    # Unshare-based fallback (original isolation strategy).
+    run_cmd = _build_run_command(jar_path, kotlinc_path)
+    try:
+        proc = subprocess.Popen(
+            run_cmd,
+            cwd=sandbox_dir,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            preexec_fn=_drop_privileges_and_limit_resources,
+            start_new_session=True,  # own process group, for group-kill on timeout
+            env={
+                "PATH": "/usr/bin:/bin",
+                "HOME": sandbox_dir,
+                "JAVA_TOOL_OPTIONS": "",
+                "_JAVA_OPTIONS": "",
+            },
+        )
+    except Exception as exc:
+        return ScoreResult(
+            total=0,
+            matches=0,
+            mismatches=[],
+            compiled=True,
+            error=f"failed to execute sandboxed run: {exc}",
+            isolation="none",
+        )
+
+    try:
+        stdout, stderr = proc.communicate(input=stdin_payload, timeout=RUN_TIMEOUT_SECS)
+        returncode = proc.returncode
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        try:
+            proc.communicate(timeout=2)
+        except Exception:
+            pass
+        return ScoreResult(
+            total=0,
+            matches=0,
+            mismatches=[],
+            compiled=True,
+            error=(
+                f"compiled program did not finish within {RUN_TIMEOUT_SECS}s "
+                "(run timeout -- likely an infinite loop or blocking I/O in "
+                "the generated code); process group was killed"
+            ),
+            isolation="unshare",
+        )
+    except Exception as exc:
+        _kill_process_group(proc)
+        return ScoreResult(
+            total=0,
+            matches=0,
+            mismatches=[],
+            compiled=True,
+            error=f"error while running sandboxed program: {exc}",
+            isolation="unshare",
+        )
+
+    class _R:
+        pass
+
+    run_proc = _R()
+    run_proc.returncode = returncode
+    run_proc.stdout = stdout
+    run_proc.stderr = stderr
+    return ("unshare", run_proc)
 
 
 def _kill_process_group(proc: "subprocess.Popen") -> None:
