@@ -1,0 +1,498 @@
+"""
+sandbox_score: compile and run untrusted, AI-generated Kotlin code against a
+trusted Python "oracle" function, in as much isolation as this environment
+allows, and score how well it matches.
+
+See REASONING.md in this directory for the isolation strategy, what was
+checked (Docker availability, etc.), and the honest list of gaps vs. a real
+container-based deployment.
+
+This module NEVER raises on bad or hostile input Kotlin. Every failure mode
+(doesn't compile, throws at runtime, hangs, tries to do something it
+shouldn't) is turned into a ScoreResult with compiled/error fields set
+appropriately. A bug in sandbox_score's own plumbing is the only thing that
+should produce an unhandled exception here.
+"""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import inspect
+import os
+import resource
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import traceback
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterable, Optional
+
+# --------------------------------------------------------------------------
+# Public result type
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class ScoreResult:
+    total: int
+    matches: int
+    mismatches: list[tuple]  # (input, expected, got), capped at ~20
+    compiled: bool
+    error: Optional[str] = None
+
+
+# --------------------------------------------------------------------------
+# Tunables
+# --------------------------------------------------------------------------
+
+MISMATCH_CAP = 20
+
+COMPILE_TIMEOUT_SECS = 90  # kotlinc JVM startup + compile is slow but bounded
+RUN_TIMEOUT_SECS = 10  # wall-clock budget for running the compiled program
+                        # against the *entire* input_range in one process
+
+RLIMIT_CPU_SECS = 10          # CPU seconds for the run
+RLIMIT_AS_BYTES = 3 * 1024 * 1024 * 1024  # 3GB address space -- the JVM
+# reserves a lot of *virtual* address space up front (heap + metaspace +
+# per-thread stacks) even when actual RSS usage is small, so RLIMIT_AS has
+# to be generous or the JVM fails to start threads at all (manifests
+# confusingly as "pthread_create failed (EAGAIN)"). Actual resident memory
+# is still bounded in practice by the heap/metaspace defaults; this rlimit
+# is a backstop against unbounded growth, not a tight memory cap.
+RLIMIT_FSIZE_BYTES = 10 * 1024 * 1024  # 10MB max file it can create
+RLIMIT_NOFILE = 512
+# The JVM itself spins up a couple dozen threads (GC, JIT compiler, GC
+# refinement, etc.) even for a trivial program, and RLIMIT_NPROC counts
+# threads too. We still want a cap to bound a deliberate fork-bomb / thread
+# bomb, just well above the JVM's own baseline thread count.
+RLIMIT_NPROC = 1024
+
+SANDBOX_UID = 65534  # "nobody" on virtually every Linux distro
+SANDBOX_GID = 65534  # "nogroup" / "nobody"
+
+ERROR_SENTINEL = "__SANDBOX_SCORE_ERROR__"
+
+_DRIVER_TEMPLATE = """
+import java.io.BufferedReader
+import java.io.InputStreamReader
+
+{user_code}
+
+fun main() {{
+    val br = BufferedReader(InputStreamReader(System.`in`))
+    var line: String?
+    while (true) {{
+        line = br.readLine() ?: break
+        if (line.isEmpty()) continue
+        try {{
+            val x = line.trim().toInt()
+            val result = solve(x)
+            println(result.toString())
+        }} catch (t: Throwable) {{
+            println("{sentinel}:" + (t.message ?: t.javaClass.simpleName))
+        }}
+    }}
+}}
+"""
+
+
+# --------------------------------------------------------------------------
+# Oracle loading
+# --------------------------------------------------------------------------
+
+
+def _load_oracle_function(oracle_module: str) -> Callable[[int], int]:
+    """
+    Load the real/oracle function from oracle_module, which is either a
+    dotted importable module name or a filesystem path to a .py file.
+    Looks for a function literally named `oracle`, else the sole top-level
+    function defined in the module.
+    """
+    path = Path(oracle_module)
+    if oracle_module.endswith(".py") and path.exists():
+        spec = importlib.util.spec_from_file_location(path.stem, path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"could not load spec for {oracle_module}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)  # type: ignore[union-attr]
+    else:
+        module = importlib.import_module(oracle_module)
+
+    if hasattr(module, "oracle") and callable(module.oracle):
+        return module.oracle
+
+    candidates = [
+        obj
+        for name, obj in inspect.getmembers(module, inspect.isfunction)
+        if obj.__module__ == module.__name__
+    ]
+    if len(candidates) == 1:
+        return candidates[0]
+    raise AttributeError(
+        f"{oracle_module!r} must define a function named 'oracle', or "
+        f"exactly one top-level function (found {len(candidates)})"
+    )
+
+
+# --------------------------------------------------------------------------
+# Compiler discovery
+# --------------------------------------------------------------------------
+
+
+def _find_kotlinc() -> Optional[str]:
+    env_path = os.environ.get("KOTLINC_PATH")
+    if env_path and Path(env_path).exists():
+        return env_path
+    found = shutil.which("kotlinc")
+    if found:
+        return found
+    default = "/opt/kotlinc/bin/kotlinc"
+    if Path(default).exists():
+        return default
+    return None
+
+
+def _find_unshare() -> Optional[str]:
+    return shutil.which("unshare")
+
+
+# --------------------------------------------------------------------------
+# Sandboxed subprocess helpers
+# --------------------------------------------------------------------------
+
+
+def _drop_privileges_and_limit_resources():
+    """
+    preexec_fn used for the *run* step (never the compiler, which needs more
+    headroom and runs before we've written anything untrusted to disk other
+    than source text). Runs in the forked child, before exec().
+    """
+    try:
+        resource.setrlimit(resource.RLIMIT_CPU, (RLIMIT_CPU_SECS, RLIMIT_CPU_SECS))
+    except Exception:
+        pass
+    try:
+        resource.setrlimit(resource.RLIMIT_AS, (RLIMIT_AS_BYTES, RLIMIT_AS_BYTES))
+    except Exception:
+        pass
+    try:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (RLIMIT_FSIZE_BYTES, RLIMIT_FSIZE_BYTES))
+    except Exception:
+        pass
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (RLIMIT_NOFILE, RLIMIT_NOFILE))
+    except Exception:
+        pass
+    try:
+        resource.setrlimit(resource.RLIMIT_NPROC, (RLIMIT_NPROC, RLIMIT_NPROC))
+    except Exception:
+        pass
+
+    # Note: process-group/session creation is handled by the caller via
+    # subprocess's start_new_session=True, so we don't call os.setsid() here
+    # (it would fail with EPERM since the child is already a session leader
+    # by the time preexec_fn runs under start_new_session).
+    #
+    # Note: privilege drop (setuid/setgid to the unprivileged sandbox user)
+    # is handled separately, either by `unshare --net --setuid --setgid`
+    # (when unshare is available: it must create the net namespace as root
+    # *then* drop privileges before exec'ing the real program) or, if
+    # `unshare` is unavailable, directly below.
+    if os.geteuid() == 0 and not _find_unshare():
+        try:
+            os.setgroups([])
+            os.setgid(SANDBOX_GID)
+            os.setuid(SANDBOX_UID)
+        except Exception:
+            pass
+
+
+def _build_run_command(jar_or_class_dir: str, kotlinc_path: str) -> list[str]:
+    """
+    Build the argv to execute the compiled program. Wrapped in `unshare --net`
+    when available to put the process in a fresh network namespace with no
+    configured interfaces (no route to anywhere, including localhost on the
+    host's real interfaces). This is verified in the self-review / tests.
+    """
+    kotlin_launcher = str(Path(kotlinc_path).parent / "kotlin")
+    inner = [kotlin_launcher, "-classpath", jar_or_class_dir, "MainKt"]
+
+    unshare_path = _find_unshare()
+    if unshare_path:
+        return [
+            unshare_path,
+            "--net",
+            "--setuid",
+            str(SANDBOX_UID),
+            "--setgid",
+            str(SANDBOX_GID),
+            "--",
+        ] + inner
+    return inner
+
+
+# --------------------------------------------------------------------------
+# Main entry point
+# --------------------------------------------------------------------------
+
+
+def sandbox_score(kotlin_fn: str, oracle_module: str, input_range: Iterable[int]) -> ScoreResult:
+    inputs = list(input_range)
+    total = len(inputs)
+
+    # 1. Load the oracle. If this fails, it's our own setup that's broken,
+    #    not the untrusted code's fault -- but we still never want to raise
+    #    out of this function, so wrap it defensively too.
+    try:
+        oracle_fn = _load_oracle_function(oracle_module)
+    except Exception as exc:
+        return ScoreResult(
+            total=total,
+            matches=0,
+            mismatches=[],
+            compiled=False,
+            error=f"failed to load oracle_module {oracle_module!r}: {exc}",
+        )
+
+    try:
+        expected = [oracle_fn(x) for x in inputs]
+    except Exception as exc:
+        return ScoreResult(
+            total=total,
+            matches=0,
+            mismatches=[],
+            compiled=False,
+            error=f"oracle function raised while computing expected values: {exc}",
+        )
+
+    kotlinc_path = _find_kotlinc()
+    if kotlinc_path is None:
+        return ScoreResult(
+            total=total,
+            matches=0,
+            mismatches=[],
+            compiled=False,
+            error="kotlinc not found on this system (set KOTLINC_PATH or install it)",
+        )
+
+    sandbox_dir = tempfile.mkdtemp(prefix="sandbox_score_")
+    try:
+        return _compile_and_run(kotlin_fn, inputs, expected, kotlinc_path, sandbox_dir)
+    except Exception as exc:  # pragma: no cover - last-resort safety net
+        return ScoreResult(
+            total=total,
+            matches=0,
+            mismatches=[],
+            compiled=False,
+            error=f"internal sandbox_score error: {exc}\n{traceback.format_exc()}",
+        )
+    finally:
+        shutil.rmtree(sandbox_dir, ignore_errors=True)
+
+
+def _compile_and_run(
+    kotlin_fn: str,
+    inputs: list[int],
+    expected: list[Any],
+    kotlinc_path: str,
+    sandbox_dir: str,
+) -> ScoreResult:
+    total = len(inputs)
+    src_path = Path(sandbox_dir, "Main.kt")
+    jar_path = Path(sandbox_dir, "out.jar")
+
+    driver_source = _DRIVER_TEMPLATE.format(
+        user_code=kotlin_fn, sentinel=ERROR_SENTINEL
+    )
+    src_path.write_text(driver_source)
+
+    # Make the sandbox dir and source read-only-ish for the eventual
+    # unprivileged run step (compile still happens as us, before privileges
+    # are dropped for the *run*).
+    os.chmod(sandbox_dir, 0o755)
+
+    compile_cmd = [kotlinc_path, str(src_path), "-include-runtime", "-d", str(jar_path)]
+
+    try:
+        compile_proc = subprocess.run(
+            compile_cmd,
+            cwd=sandbox_dir,
+            capture_output=True,
+            text=True,
+            timeout=COMPILE_TIMEOUT_SECS,
+            env={**os.environ, "JAVA_TOOL_OPTIONS": ""},
+        )
+    except subprocess.TimeoutExpired:
+        return ScoreResult(
+            total=total,
+            matches=0,
+            mismatches=[],
+            compiled=False,
+            error=f"kotlinc did not finish within {COMPILE_TIMEOUT_SECS}s (compile timeout)",
+        )
+
+    if compile_proc.returncode != 0:
+        return ScoreResult(
+            total=total,
+            matches=0,
+            mismatches=[],
+            compiled=False,
+            error=_truncate(compile_proc.stderr or compile_proc.stdout),
+        )
+
+    # Make the jar world-readable so the unprivileged "nobody" user (which we
+    # setuid to below) can read+execute it, but keep the sandbox dir itself
+    # otherwise locked down to this run.
+    try:
+        os.chmod(jar_path, 0o644)
+        os.chmod(sandbox_dir, 0o755)
+    except Exception:
+        pass
+
+    run_cmd = _build_run_command(str(jar_path), kotlinc_path)
+    stdin_payload = "\n".join(str(x) for x in inputs) + "\n"
+
+    try:
+        proc = subprocess.Popen(
+            run_cmd,
+            cwd=sandbox_dir,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            preexec_fn=_drop_privileges_and_limit_resources,
+            start_new_session=True,  # own process group, for group-kill on timeout
+            env={
+                "PATH": "/usr/bin:/bin",
+                "HOME": sandbox_dir,
+                "JAVA_TOOL_OPTIONS": "",
+                "_JAVA_OPTIONS": "",
+            },
+        )
+    except Exception as exc:
+        return ScoreResult(
+            total=total,
+            matches=0,
+            mismatches=[],
+            compiled=True,
+            error=f"failed to execute sandboxed run: {exc}",
+        )
+
+    try:
+        stdout, stderr = proc.communicate(input=stdin_payload, timeout=RUN_TIMEOUT_SECS)
+        returncode = proc.returncode
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        try:
+            proc.communicate(timeout=2)
+        except Exception:
+            pass
+        return ScoreResult(
+            total=total,
+            matches=0,
+            mismatches=[],
+            compiled=True,
+            error=(
+                f"compiled program did not finish within {RUN_TIMEOUT_SECS}s "
+                "(run timeout -- likely an infinite loop or blocking I/O in "
+                "the generated code); process group was killed"
+            ),
+        )
+    except Exception as exc:
+        _kill_process_group(proc)
+        return ScoreResult(
+            total=total,
+            matches=0,
+            mismatches=[],
+            compiled=True,
+            error=f"error while running sandboxed program: {exc}",
+        )
+
+    class _R:
+        pass
+
+    run_proc = _R()
+    run_proc.returncode = returncode
+    run_proc.stdout = stdout
+    run_proc.stderr = stderr
+
+    if run_proc.returncode != 0 and not run_proc.stdout:
+        return ScoreResult(
+            total=total,
+            matches=0,
+            mismatches=[],
+            compiled=True,
+            error=_truncate(
+                f"sandboxed run exited with code {run_proc.returncode}: "
+                f"{run_proc.stderr}"
+            ),
+        )
+
+    out_lines = run_proc.stdout.splitlines()
+    matches = 0
+    mismatches: list[tuple] = []
+    run_errors = 0
+
+    for i, (x, exp) in enumerate(zip(inputs, expected)):
+        got_line = out_lines[i] if i < len(out_lines) else None
+        if got_line is None:
+            got: Any = "<no output>"
+        elif got_line.startswith(ERROR_SENTINEL):
+            got = f"<runtime error: {got_line[len(ERROR_SENTINEL) + 1:]}>"
+            run_errors += 1
+        else:
+            try:
+                got = int(got_line)
+            except ValueError:
+                got = got_line
+
+        if got == exp:
+            matches += 1
+        elif len(mismatches) < MISMATCH_CAP:
+            mismatches.append((x, exp, got))
+
+    error = None
+    if len(out_lines) < total:
+        error = (
+            f"sandboxed run produced fewer output lines ({len(out_lines)}) than "
+            f"inputs ({total}); it may have crashed partway through"
+        )
+    elif run_errors:
+        error = f"{run_errors}/{total} inputs raised a runtime exception in the sandboxed code"
+
+    return ScoreResult(
+        total=total,
+        matches=matches,
+        mismatches=mismatches,
+        compiled=True,
+        error=error,
+    )
+
+
+def _kill_process_group(proc: "subprocess.Popen") -> None:
+    """Kill the whole process group started for the sandboxed run (the
+    process itself plus anything it may have forked, e.g. the unshare
+    wrapper's child or JVM helper threads/processes)."""
+    import signal
+
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _truncate(s: Optional[str], limit: int = 4000) -> str:
+    if s is None:
+        return ""
+    s = s.strip()
+    if len(s) > limit:
+        return s[:limit] + "... [truncated]"
+    return s

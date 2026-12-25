@@ -1,0 +1,166 @@
+"""
+Tests for sandbox_score.
+
+These tests actually invoke kotlinc and run compiled programs, so they are
+slower than typical unit tests (compilation alone takes several seconds per
+case due to JVM startup). They are the real proof this tool works: a
+matching Kotlin function scores perfectly, a wrong one scores low/zero, and
+hostile/broken code never crashes the harness itself.
+
+Run with: python3 -m pytest src/sandbox_score/tests/ -v
+(or plain `python3 -m unittest` — no pytest-specific features are used
+beyond test discovery, so unittest works too).
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from sandbox_score import sandbox_score  # noqa: E402
+
+ORACLE_PATH = str(Path(__file__).resolve().parent / "oracle_example.py")
+INPUT_RANGE = range(-5, 6)
+
+
+def _have_kotlinc() -> bool:
+    from sandbox_score.sandbox_score import _find_kotlinc
+
+    return _find_kotlinc() is not None
+
+
+@unittest.skipUnless(_have_kotlinc(), "kotlinc not available in this environment")
+class SandboxScoreTests(unittest.TestCase):
+    def test_matching_function_scores_perfectly(self):
+        good_kt = """
+        fun solve(input: Int): Int {
+            if (input < 0) return -input * 2
+            return input * input + 3
+        }
+        """
+        result = sandbox_score(good_kt, ORACLE_PATH, INPUT_RANGE)
+        self.assertTrue(result.compiled)
+        self.assertIsNone(result.error)
+        self.assertEqual(result.total, len(list(INPUT_RANGE)))
+        self.assertEqual(result.matches, result.total)
+        self.assertEqual(result.mismatches, [])
+
+    def test_wrong_function_scores_low_but_compiles(self):
+        wrong_kt = """
+        fun solve(input: Int): Int {
+            return input + 1
+        }
+        """
+        result = sandbox_score(wrong_kt, ORACLE_PATH, INPUT_RANGE)
+        self.assertTrue(result.compiled)
+        self.assertLess(result.matches, result.total)
+        self.assertTrue(len(result.mismatches) > 0)
+        # every mismatch tuple has the right shape
+        for item in result.mismatches:
+            self.assertEqual(len(item), 3)
+
+    def test_non_compiling_code_is_reported_not_raised(self):
+        broken_kt = """
+        fun solve(input: Int): Int {
+            return input +
+        }
+        """
+        result = sandbox_score(broken_kt, ORACLE_PATH, INPUT_RANGE)
+        self.assertFalse(result.compiled)
+        self.assertEqual(result.matches, 0)
+        self.assertIsNotNone(result.error)
+        self.assertEqual(result.mismatches, [])
+
+    def test_empty_garbage_does_not_crash(self):
+        result = sandbox_score("not even kotlin {{{", ORACLE_PATH, INPUT_RANGE)
+        self.assertFalse(result.compiled)
+        self.assertIsNotNone(result.error)
+
+    def test_infinite_loop_times_out_instead_of_hanging(self):
+        infinite_kt = """
+        fun solve(input: Int): Int {
+            while (true) { }
+            return input
+        }
+        """
+        start = time.time()
+        result = sandbox_score(infinite_kt, ORACLE_PATH, [1])
+        elapsed = time.time() - start
+        # Must return in bounded time (compile + run timeout + slack),
+        # never hang indefinitely.
+        self.assertLess(elapsed, 60)
+        self.assertTrue(result.compiled)  # it did compile fine
+        self.assertEqual(result.matches, 0)
+        self.assertIsNotNone(result.error)
+
+    def test_network_access_attempt_does_not_succeed(self):
+        # A snippet that tries to open a socket. Under network-namespace
+        # isolation this should fail fast (no route to host) rather than
+        # actually reaching the network.
+        net_kt = """
+        import java.net.Socket
+        fun solve(input: Int): Int {
+            return try {
+                val s = Socket("8.8.8.8", 53)
+                s.close()
+                1
+            } catch (e: Exception) {
+                -1
+            }
+        }
+        """
+        result = sandbox_score(net_kt, ORACLE_PATH, [1])
+        self.assertTrue(result.compiled)
+        # The program caught the connection failure and returned -1 (its own
+        # "not connected" sentinel), which will not match the oracle's
+        # value for input 1, proving the connection attempt did not
+        # succeed under the sandbox.
+        self.assertEqual(result.matches, 0)
+        got = result.mismatches[0][2]
+        self.assertEqual(got, -1)
+
+    def test_malicious_file_read_attempt_is_contained(self):
+        # Try to read something outside the sandbox dir. We don't assert
+        # this *cannot* read anything (documented gap: no filesystem jail),
+        # only that doing so doesn't crash the harness and is scored like
+        # any other wrong answer if it doesn't match the oracle.
+        file_kt = """
+        import java.io.File
+        fun solve(input: Int): Int {
+            return try {
+                val content = File("/etc/shadow").readText()
+                content.length
+            } catch (e: Exception) {
+                -999
+            }
+        }
+        """
+        result = sandbox_score(file_kt, ORACLE_PATH, [1])
+        self.assertTrue(result.compiled)
+        self.assertIsInstance(result.matches, int)  # just must not crash
+
+
+class SandboxScoreNoCompilerFallbackTest(unittest.TestCase):
+    def test_missing_kotlinc_reports_cleanly(self):
+        import sys as _sys
+        from unittest.mock import patch
+
+        import sandbox_score.sandbox_score  # noqa: F401  (ensure submodule imported)
+
+        module = _sys.modules["sandbox_score.sandbox_score"]
+
+        with patch.object(module, "_find_kotlinc", return_value=None):
+            result = module.sandbox_score(
+                "fun solve(input: Int): Int = input", ORACLE_PATH, [1]
+            )
+        self.assertFalse(result.compiled)
+        self.assertIn("kotlinc not found", result.error)
+
+
+if __name__ == "__main__":
+    unittest.main()
