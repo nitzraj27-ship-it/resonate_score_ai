@@ -1,0 +1,20 @@
+I explored the provided source folder thoroughly, searching for string
+constants, encoded byte arrays, and any class with obvious pricing/scoring
+responsibility. I also grepped for common key-like patterns.
+
+I could not find any hardcoded secrets, nor could I identify a class
+clearly responsible for core business logic -- the folder appears to only
+contain UI and utility code with no scoring/pricing entry point.
+
+## SECRETS
+None found
+
+## RECONSTRUCTED_FUNCTION
+None found
+
+## CLASSES_TRACED
+None found
+
+## CONFIDENCE_NOTES
+Low confidence that this represents the full app; it's possible the
+relevant module was stripped out of this build before decompilation.

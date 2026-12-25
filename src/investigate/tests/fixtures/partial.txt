@@ -1,0 +1,16 @@
+I found a likely secret and the entry-point class, but ran out of time
+tracing the full tier table, so I can't give a complete reconstruction.
+
+## SECRETS
+- value: 51,4a,2c,19 | encoding: xor
+
+## RECONSTRUCTED_FUNCTION
+None found
+
+## CLASSES_TRACED
+- name: Ha | how_found: text search for "price"
+- name: Mf | role: likely holds the key
+
+## CONFIDENCE_NOTES
+Medium confidence on the secret; low confidence overall since the
+reconstruction is incomplete.
