@@ -1,0 +1,36 @@
+I explored the decompiled source folder to look for secrets and the core
+pricing logic.
+
+First, I searched for suspicious string constants and found a candidate in
+class `Mf`. I then looked at the entry point `Ha`, which is referenced from
+the main activity via `onCreate`. Reading `Ha`, I found it calls
+`Mf.d()` to obtain a decoding key, and `Dm.e()`, `Dm.f()`, `Dm.g()` for
+tier lookups. I ruled out `Ez0` and `Vu` as decoys -- they are an unrelated
+bundled Base64 utility library with no references from `Ha`.
+
+## SECRETS
+- value: 51,4a,2c,19 | location: Mf.kt:42 | encoding: xor
+- value: cHJpY2luZy1zZWNyZXQ= | location: Dm.kt:17 | encoding: base64
+
+## RECONSTRUCTED_FUNCTION
+```kotlin
+fun calculatePrice(tier: Int, amount: Double): Double {
+    val key = decodeXorKey(byteArrayOf(0x51, 0x4a, 0x2c, 0x19))
+    val multiplier = when (tier) {
+        0 -> 1.0
+        1 -> 1.15
+        else -> 1.3
+    }
+    return amount * multiplier + key.sum()
+}
+```
+
+## CLASSES_TRACED
+- name: Ha | role: entry point / orchestrates pricing | how_found: referenced from MainActivity.onCreate
+- name: Mf | role: holds XOR-encoded secret key | how_found: referenced from Ha as Mf.d
+- name: Dm | role: tier lookup table | how_found: referenced from Ha as Dm.e/f/g
+
+## CONFIDENCE_NOTES
+High confidence. Both the key and the tier table were found through direct
+code references from the entry point, not guessed from naming. The decoy
+classes Ez0/Vu were confirmed unrelated by checking their callers (none).
