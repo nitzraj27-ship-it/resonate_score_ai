@@ -37,10 +37,16 @@ class ClaudeCodeProvider:
         self.timeout_s = timeout_s
 
     def run(self, source_dir: str, prompt: str) -> str:
-        cmd = [self.binary, "-p", prompt, "--cwd", source_dir]
+        # NOTE: the real `claude` CLI has no --cwd flag (verified against
+        # the installed binary -- it errors with "unknown option '--cwd'").
+        # The correct way to scope it to source_dir is the ordinary
+        # subprocess working directory, same as any other CLI tool.
+        cmd = [self.binary, "-p", prompt]
         try:
             proc = subprocess.run(
                 cmd,
+                cwd=source_dir,
+                stdin=subprocess.DEVNULL,  # non-interactive: never wait on stdin
                 capture_output=True,
                 text=True,
                 timeout=self.timeout_s,
@@ -57,9 +63,9 @@ class ClaudeCodeProvider:
             ) from exc
 
         if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or '').strip()[:2000]
             raise ProviderError(
-                f"claude-code provider exited with code {proc.returncode}: "
-                f"{proc.stderr.strip()[:2000]}"
+                f"claude-code provider exited with code {proc.returncode}: {detail}"
             )
         return proc.stdout
 

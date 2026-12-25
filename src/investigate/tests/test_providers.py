@@ -28,15 +28,19 @@ def test_mock_provider_can_raise():
 def test_claude_code_provider_success(monkeypatch):
     captured = {}
 
-    def fake_run(cmd, capture_output, text, timeout, check):
+    def fake_run(cmd, cwd, stdin, capture_output, text, timeout, check):
         captured["cmd"] = cmd
+        captured["cwd"] = cwd
         return subprocess.CompletedProcess(cmd, returncode=0, stdout="final answer", stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     provider = ClaudeCodeProvider()
     out = provider.run("/src", "do the thing")
     assert out == "final answer"
-    assert captured["cmd"] == ["claude", "-p", "do the thing", "--cwd", "/src"]
+    # No --cwd flag -- the real `claude` CLI doesn't support one. Scoping
+    # to source_dir is done via the ordinary subprocess working directory.
+    assert captured["cmd"] == ["claude", "-p", "do the thing"]
+    assert captured["cwd"] == "/src"
 
 
 def test_claude_code_provider_missing_binary(monkeypatch):
@@ -50,17 +54,28 @@ def test_claude_code_provider_missing_binary(monkeypatch):
 
 
 def test_claude_code_provider_nonzero_exit(monkeypatch):
-    def fake_run(cmd, capture_output, text, timeout, check):
+    def fake_run(cmd, cwd, stdin, capture_output, text, timeout, check):
         return subprocess.CompletedProcess(cmd, returncode=1, stdout="", stderr="auth error")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     provider = ClaudeCodeProvider()
-    with pytest.raises(ProviderError):
+    with pytest.raises(ProviderError, match="auth error"):
+        provider.run("/src", "prompt")
+
+
+def test_claude_code_provider_nonzero_exit_falls_back_to_stdout(monkeypatch):
+    # Some CLI errors (e.g. auth) are written to stdout, not stderr.
+    def fake_run(cmd, cwd, stdin, capture_output, text, timeout, check):
+        return subprocess.CompletedProcess(cmd, returncode=1, stdout="auth error on stdout", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    provider = ClaudeCodeProvider()
+    with pytest.raises(ProviderError, match="auth error on stdout"):
         provider.run("/src", "prompt")
 
 
 def test_claude_code_provider_timeout(monkeypatch):
-    def fake_run(cmd, capture_output, text, timeout, check):
+    def fake_run(cmd, cwd, stdin, capture_output, text, timeout, check):
         raise subprocess.TimeoutExpired(cmd, timeout)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
