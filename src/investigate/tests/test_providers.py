@@ -62,6 +62,14 @@ def test_claude_code_provider_success(monkeypatch):
             stdout="final answer", stderr="", timed_out=False, truncated=False
         )
 
+    # shutil.which is mocked rather than left real: ClaudeCodeProvider now
+    # resolves self.binary through it before ever calling Popen (a real
+    # Windows bug -- see providers.py and test_claude_code_provider_
+    # missing_binary below -- means the bare name alone isn't enough).
+    # Returning the name unchanged keeps this test's own cmd[0] assertion
+    # meaningful and independent of whatever "claude" happens to resolve
+    # to (or not) in whatever environment runs this suite.
+    monkeypatch.setattr("investigate.providers.shutil.which", lambda name: name)
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     monkeypatch.setattr(
         "investigate.providers.bounded_communicate", fake_bounded_communicate
@@ -95,12 +103,34 @@ def test_claude_code_provider_success(monkeypatch):
 
 
 def test_claude_code_provider_missing_binary(monkeypatch):
+    # Primary "not found" path as of the Windows fix: shutil.which()
+    # itself returns None, and Popen is never even called.
+    monkeypatch.setattr("investigate.providers.shutil.which", lambda name: None)
+
+    def fake_popen(*a, **k):
+        raise AssertionError("Popen should not be called when which() finds nothing")
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    provider = ClaudeCodeProvider()
+    with pytest.raises(ProviderError, match="not found on PATH"):
+        provider.run("/src", "prompt")
+
+
+def test_claude_code_provider_binary_vanishes_between_which_and_popen(monkeypatch):
+    # Defense-in-depth path: shutil.which() resolves something, but Popen
+    # still raises FileNotFoundError (e.g. a race where the binary was
+    # removed in between). Still reported as the same clean ProviderError,
+    # not left to bubble up as a raw FileNotFoundError.
+    monkeypatch.setattr(
+        "investigate.providers.shutil.which", lambda name: "/resolved/claude"
+    )
+
     def fake_popen(*a, **k):
         raise FileNotFoundError("no such file")
 
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     provider = ClaudeCodeProvider()
-    with pytest.raises(ProviderError):
+    with pytest.raises(ProviderError, match="not found on PATH"):
         provider.run("/src", "prompt")
 
 
@@ -113,6 +143,7 @@ def test_claude_code_provider_nonzero_exit(monkeypatch):
             stdout="", stderr="auth error", timed_out=False, truncated=False
         )
 
+    monkeypatch.setattr("investigate.providers.shutil.which", lambda name: name)
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     monkeypatch.setattr(
         "investigate.providers.bounded_communicate", fake_bounded_communicate
@@ -132,6 +163,7 @@ def test_claude_code_provider_nonzero_exit_falls_back_to_stdout(monkeypatch):
             stdout="auth error on stdout", stderr="", timed_out=False, truncated=False
         )
 
+    monkeypatch.setattr("investigate.providers.shutil.which", lambda name: name)
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     monkeypatch.setattr(
         "investigate.providers.bounded_communicate", fake_bounded_communicate
@@ -150,6 +182,7 @@ def test_claude_code_provider_timeout(monkeypatch):
             stdout="", stderr="", timed_out=True, truncated=False
         )
 
+    monkeypatch.setattr("investigate.providers.shutil.which", lambda name: name)
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     monkeypatch.setattr(
         "investigate.providers.bounded_communicate", fake_bounded_communicate
@@ -172,6 +205,7 @@ def test_claude_code_provider_truncated_output_raises(monkeypatch):
             stdout="partial...", stderr="", timed_out=False, truncated=True
         )
 
+    monkeypatch.setattr("investigate.providers.shutil.which", lambda name: name)
     monkeypatch.setattr(subprocess, "Popen", fake_popen)
     monkeypatch.setattr(
         "investigate.providers.bounded_communicate", fake_bounded_communicate

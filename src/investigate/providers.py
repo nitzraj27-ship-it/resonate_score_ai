@@ -9,6 +9,7 @@ credential.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from typing import Protocol, runtime_checkable
 
@@ -155,8 +156,33 @@ class ClaudeCodeProvider:
         # prompt starting with "-" could have it misread as a CLI flag
         # rather than the prompt text. Verified the real `claude` CLI
         # accepts "-- " after "-p" (the prompt still reaches it normally).
+        #
+        # Resolve self.binary via shutil.which() first rather than handing
+        # the bare name straight to Popen. Found live on Windows: `claude`
+        # is installed there as an npm shim (both an extension-less
+        # `claude` file and a `claude.cmd`), and `where.exe claude` finds
+        # it fine -- but subprocess.Popen(["claude", ...]) without
+        # shell=True still raised FileNotFoundError. Root cause: on
+        # Windows, Popen (without shell=True) goes through CreateProcess,
+        # whose own implicit executable search does NOT consult the
+        # PATHEXT env var, so it never tries the .cmd extension -- unlike
+        # an interactive shell's command resolution (or `where.exe`, or
+        # Python's own shutil.which(), which explicitly checks PATHEXT),
+        # none of which go through CreateProcess's search at all. This
+        # silently made the one real, working provider entirely unusable
+        # on Windows. shutil.which() resolves to the correct full path
+        # (e.g. ...\npm\claude.cmd) up front, sidestepping CreateProcess's
+        # search limitation entirely; on Linux/Mac this is a no-op change
+        # (it resolves the same extension-less shim Popen already found).
+        resolved_binary = shutil.which(self.binary)
+        if resolved_binary is None:
+            raise ProviderError(
+                f"'{self.binary}' CLI not found on PATH. Install/auth the "
+                "Claude Code CLI to use the claude-code provider."
+            )
+
         cmd = [
-            self.binary,
+            resolved_binary,
             "-p",
             "--restricted",
             "--tools",
@@ -175,6 +201,9 @@ class ClaudeCodeProvider:
                 env=_claude_subprocess_env(),
             )
         except FileNotFoundError as exc:
+            # Defense in depth, not the primary path any more: covers the
+            # narrow race where the binary shutil.which() just resolved is
+            # removed between that check and this call.
             raise ProviderError(
                 f"'{self.binary}' CLI not found on PATH. Install/auth the "
                 "Claude Code CLI to use the claude-code provider."

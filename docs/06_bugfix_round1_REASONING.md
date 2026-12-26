@@ -930,3 +930,51 @@ partial (not total) failure. Full suite: **118/118 passing** (up from
 or anything run in this sandbox -- it took a real signed APK, which is
 exactly the point of the user doing this test themselves rather than
 relying on synthetic fixtures alone.
+
+### 24. `ClaudeCodeProvider` couldn't find the real `claude` CLI on Windows at all
+
+**Found by:** the user's own Windows test, right after fix #23 got them
+past decompiling. The pipeline failed with `'claude' CLI not found on
+PATH`, even though `where.exe claude` found it fine (both an
+extension-less `claude` shim and `claude.cmd`, the standard pair npm
+installs globally on Windows).
+
+Root cause: `ClaudeCodeProvider.run()` passed the bare name `"claude"`
+straight to `subprocess.Popen([...])` without `shell=True`. On Windows,
+`Popen` without `shell=True` goes through the Win32 `CreateProcess` API,
+whose own implicit executable search does **not** consult the `PATHEXT`
+environment variable -- so it never tries appending `.cmd`. An
+interactive shell's own command resolution (and `where.exe`, and
+Python's `shutil.which()`) all do consult `PATHEXT` -- none of them go
+through `CreateProcess`'s search at all -- which is why the same name
+"worked" everywhere the user checked it by hand but not from inside this
+tool. This silently made the one real, working provider (`claude-code`)
+completely unusable on Windows -- a total block, not a degraded mode,
+for the single platform this provider has a real implementation on.
+
+**Fixed:** `ClaudeCodeProvider.run()` now resolves `self.binary` through
+`shutil.which()` before building the subprocess command, and uses that
+fully-resolved path (e.g. `...\npm\claude.cmd`) instead of the bare name.
+`shutil.which()` already performs the PATHEXT-aware search `CreateProcess`
+doesn't -- sidestepping the limitation entirely rather than guessing at
+which extension to append. If `shutil.which()` finds nothing, the same
+`ProviderError` message is raised immediately. The original
+`except FileNotFoundError` around the `Popen` call is kept too, as
+defense-in-depth for the narrow race where the resolved binary is removed
+between the `which()` check and the call itself. On Linux/Mac this is a
+no-op change: `shutil.which("claude")` resolves to the same
+extension-less shim `Popen` already found directly.
+
+**Verification:** all 5 existing `ClaudeCodeProvider` tests updated to
+mock `shutil.which` (keeping their `cmd[0]` assertions meaningful and
+independent of whatever happens to be installed in whatever environment
+runs this suite, rather than relying on this sandbox's own real `claude`
+binary by accident). `test_claude_code_provider_missing_binary` updated
+to exercise the new primary path (`which()` returns `None`, `Popen` is
+never called). New test
+`test_claude_code_provider_binary_vanishes_between_which_and_popen` covers
+the retained defense-in-depth path. Full suite: **119/119 passing** (up
+from 118/118). Like findings #20-23, this was never caught by the
+4-agent review or anything run in this sandbox -- Linux's `Popen` never
+had this problem in the first place, which is exactly why testing on
+real Windows hardware mattered here.
