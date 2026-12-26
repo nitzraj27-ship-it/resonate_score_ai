@@ -9,8 +9,31 @@ from investigate.providers import (
     LocalProvider,
     MockProvider,
     ProviderError,
+    _claude_subprocess_env,
     make_provider,
 )
+from sandbox_score._io_limits import BoundedCommunicateResult
+
+
+class _FakeProc:
+    """Minimal stand-in for a subprocess.Popen handle.
+
+    ClaudeCodeProvider now reads output and handles timeouts entirely
+    through bounded_communicate() (see providers.py), so the real
+    stdout/stderr pipe reading never needs to be simulated here -- these
+    tests stub bounded_communicate() directly and this class only needs
+    to carry a `.returncode` and tolerate a `.kill()` call.
+    """
+
+    def __init__(self, returncode=0):
+        self.returncode = returncode
+        self.stdin = None
+        self.stdout = None
+        self.stderr = None
+        self.killed = False
+
+    def kill(self):
+        self.killed = True
 
 
 def test_mock_provider_returns_canned_response():
@@ -28,39 +51,72 @@ def test_mock_provider_can_raise():
 def test_claude_code_provider_success(monkeypatch):
     captured = {}
 
-    def fake_run(cmd, cwd, stdin, capture_output, text, timeout, check):
+    def fake_popen(cmd, cwd, stdin, stdout, stderr, text, env):
         captured["cmd"] = cmd
         captured["cwd"] = cwd
-        return subprocess.CompletedProcess(cmd, returncode=0, stdout="final answer", stderr="")
+        captured["env"] = env
+        return _FakeProc(returncode=0)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    def fake_bounded_communicate(proc, stdin_payload, timeout_secs, max_bytes):
+        return BoundedCommunicateResult(
+            stdout="final answer", stderr="", timed_out=False, truncated=False
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        "investigate.providers.bounded_communicate", fake_bounded_communicate
+    )
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "super-secret-value")
     provider = ClaudeCodeProvider()
     out = provider.run("/src", "do the thing")
     assert out == "final answer"
     # No --cwd flag -- the real `claude` CLI doesn't support one. Scoping
     # to source_dir is done via the ordinary subprocess working directory.
+    # --restricted + --tools "Read,Grep,Glob": narrows the CLI to
+    # read-only exploration only (verified against the real installed
+    # binary's own --help; see providers.py for the full rationale).
     # "--" marks end-of-options so the prompt is never misread as a flag
     # (defense-in-depth: today the prompt is always a fixed template, but
     # this is cheap insurance against a future untrusted-prompt caller).
-    assert captured["cmd"] == ["claude", "-p", "--", "do the thing"]
+    assert captured["cmd"] == [
+        "claude",
+        "-p",
+        "--restricted",
+        "--tools",
+        "Read,Grep,Glob",
+        "--",
+        "do the thing",
+    ]
     assert captured["cwd"] == "/src"
+    # Regression test for a real finding: the subprocess used to inherit
+    # the full host environment with no env= override at all, including
+    # this exact sandbox's real AWS/GH/CloudSDK credentials.
+    assert "AWS_SECRET_ACCESS_KEY" not in captured["env"]
 
 
 def test_claude_code_provider_missing_binary(monkeypatch):
-    def fake_run(*a, **k):
+    def fake_popen(*a, **k):
         raise FileNotFoundError("no such file")
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     provider = ClaudeCodeProvider()
     with pytest.raises(ProviderError):
         provider.run("/src", "prompt")
 
 
 def test_claude_code_provider_nonzero_exit(monkeypatch):
-    def fake_run(cmd, cwd, stdin, capture_output, text, timeout, check):
-        return subprocess.CompletedProcess(cmd, returncode=1, stdout="", stderr="auth error")
+    def fake_popen(cmd, cwd, stdin, stdout, stderr, text, env):
+        return _FakeProc(returncode=1)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    def fake_bounded_communicate(proc, stdin_payload, timeout_secs, max_bytes):
+        return BoundedCommunicateResult(
+            stdout="", stderr="auth error", timed_out=False, truncated=False
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        "investigate.providers.bounded_communicate", fake_bounded_communicate
+    )
     provider = ClaudeCodeProvider()
     with pytest.raises(ProviderError, match="auth error"):
         provider.run("/src", "prompt")
@@ -68,23 +124,96 @@ def test_claude_code_provider_nonzero_exit(monkeypatch):
 
 def test_claude_code_provider_nonzero_exit_falls_back_to_stdout(monkeypatch):
     # Some CLI errors (e.g. auth) are written to stdout, not stderr.
-    def fake_run(cmd, cwd, stdin, capture_output, text, timeout, check):
-        return subprocess.CompletedProcess(cmd, returncode=1, stdout="auth error on stdout", stderr="")
+    def fake_popen(cmd, cwd, stdin, stdout, stderr, text, env):
+        return _FakeProc(returncode=1)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    def fake_bounded_communicate(proc, stdin_payload, timeout_secs, max_bytes):
+        return BoundedCommunicateResult(
+            stdout="auth error on stdout", stderr="", timed_out=False, truncated=False
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        "investigate.providers.bounded_communicate", fake_bounded_communicate
+    )
     provider = ClaudeCodeProvider()
     with pytest.raises(ProviderError, match="auth error on stdout"):
         provider.run("/src", "prompt")
 
 
 def test_claude_code_provider_timeout(monkeypatch):
-    def fake_run(cmd, cwd, stdin, capture_output, text, timeout, check):
-        raise subprocess.TimeoutExpired(cmd, timeout)
+    def fake_popen(cmd, cwd, stdin, stdout, stderr, text, env):
+        return _FakeProc(returncode=None)
 
-    monkeypatch.setattr(subprocess, "run", fake_run)
+    def fake_bounded_communicate(proc, stdin_payload, timeout_secs, max_bytes):
+        return BoundedCommunicateResult(
+            stdout="", stderr="", timed_out=True, truncated=False
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        "investigate.providers.bounded_communicate", fake_bounded_communicate
+    )
     provider = ClaudeCodeProvider(timeout_s=1)
-    with pytest.raises(ProviderError):
+    with pytest.raises(ProviderError, match="timed out"):
         provider.run("/src", "prompt")
+
+
+def test_claude_code_provider_truncated_output_raises(monkeypatch):
+    # Regression test for a real finding: the subprocess previously had
+    # no output cap at all, the same bug class already fixed once for
+    # the sandboxed compiled-program run step (a buggy/verbose AI
+    # response could grow this host process's own memory unboundedly).
+    def fake_popen(cmd, cwd, stdin, stdout, stderr, text, env):
+        return _FakeProc(returncode=0)
+
+    def fake_bounded_communicate(proc, stdin_payload, timeout_secs, max_bytes):
+        return BoundedCommunicateResult(
+            stdout="partial...", stderr="", timed_out=False, truncated=True
+        )
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(
+        "investigate.providers.bounded_communicate", fake_bounded_communicate
+    )
+    provider = ClaudeCodeProvider()
+    with pytest.raises(ProviderError, match="bytes of combined stdout"):
+        provider.run("/src", "prompt")
+
+
+def test_claude_subprocess_env_strips_unrelated_credentials_and_keeps_allowed(
+    monkeypatch,
+):
+    # Regression test for _claude_subprocess_env() in isolation: every
+    # real credential an independent security review found leaking live
+    # in this exact sandbox must be stripped, while the handful of vars
+    # the `claude` CLI genuinely needs (auth, routing, proxy, PATH/HOME)
+    # must survive.
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "aws-key-id")
+    monkeypatch.setenv("GH_TOKEN", "gh-token")
+    monkeypatch.setenv("GITHUB_TOKEN", "github-token")
+    monkeypatch.setenv("CLOUDSDK_AUTH_ACCESS_TOKEN", "cloudsdk-token")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "anthropic-key")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:8080")
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("HOME", "/home/real-user")
+
+    env = _claude_subprocess_env()
+
+    for leaked in (
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "CLOUDSDK_AUTH_ACCESS_TOKEN",
+    ):
+        assert leaked not in env, f"{leaked} must not reach the claude subprocess"
+
+    assert env["ANTHROPIC_API_KEY"] == "anthropic-key"
+    assert env["HTTPS_PROXY"] == "http://proxy.example:8080"
+    assert env["PATH"] == "/usr/bin:/bin"
+    assert env["HOME"] == "/home/real-user"
 
 
 def test_stub_providers_raise_not_implemented():

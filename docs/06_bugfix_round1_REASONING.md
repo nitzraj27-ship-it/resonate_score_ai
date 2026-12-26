@@ -337,3 +337,376 @@ investigate), including real jadx, real kotlinc compile-and-run, real
 environment-detection tests, and (new) real `cli.main()`/argparse tests
 -- not just mocks. The jadx-env-leak and exit-code fixes were each also
 verified live, as a real subprocess invocation, not only via pytest.
+
+## Addendum 2: the 4-agent industry-standard review and its fix round
+
+Per the user's own explicit ask after the live CLI audit above: four
+background agents, one per real module (decompile_filter;
+investigate+providers; sandbox_score+docker_backend; cli.py), each
+researched 2-4 *named* industry standards relevant to their module (OWASP
+ASVS, the OWASP Top 10 for LLM Applications, CWE entries, the CIS Docker
+Benchmark, clig.dev, sysexits.h, and others -- cited per finding below),
+assessed the real code against them, and independently re-verified
+everything themselves (real adversarial inputs, real subprocess runs, not
+just reading the prior REASONING.md and trusting it). All four finished
+with extensive, non-overlapping, independently-verified findings. This
+addendum covers the fix-now bucket the user asked to apply before
+reviewing judgment calls; see "What's still deliberately NOT fixed" below
+for the items held back for the user's own sign-off.
+
+### 18. `sandbox_score()`'s new input-range cap was itself checked too late
+**Found by:** the sandbox_score+docker_backend agent, live, in code
+written earlier the same day (this same bug-fix round's finding #15). The
+cap (`MAX_INPUT_RANGE_SIZE`) was enforced via `len(list(input_range))` --
+materializing the *entire* iterable before ever checking its length. For
+a direct caller bypassing the CLI (the CLI's own separate pre-check,
+pure integer arithmetic, was and is unaffected) with a generator that's
+cheap-until-some-point, the dangerous cost was already paid before the
+refusal fired; and if the iterable raised partway through, the exception
+propagated completely unhandled, violating `sandbox_score()`'s own
+documented "never raises" contract. Reproduced live with a generator
+yielding past the cap, and a second one raising partway through.
+
+Fixed: the probe now uses `itertools.islice(input_range, MAX_INPUT_RANGE_SIZE + 1)`
+wrapped in `try/except Exception`, so at most `MAX_INPUT_RANGE_SIZE + 1`
+items are ever materialized regardless of what `input_range` actually is,
+and a raising iterable is reported through the normal `ScoreResult.error`
+channel instead of propagating. Two new regression tests assert the probe
+never over-consumes and that a mid-iteration exception is reported, not
+raised.
+
+### 19. The output-cap truncation message blamed the wrong thing
+**Found by:** the sandbox_score+docker_backend agent, live. The new
+`MAX_INPUT_RANGE_SIZE = 2,000,000` cap (finding #15) was never
+coordinated with the pre-existing `MAX_RUN_OUTPUT_BYTES = 10MB` cap: a
+run of 250,000 inputs (12.5% of the new ceiling) against the exact
+*correct* reconstruction hit the output cap and was reported as "likely a
+runaway print loop" -- normal, legitimate output volume mislabeled as a
+bug in the AI's own code, undermining this tool's whole "honest exposure
+report" principle.
+
+Fixed: a new `_output_cap_hint(total)` helper returns a
+total-count-aware message ("N inputs were requested... may simply mean
+the range was too large") instead of the old unconditional "runaway
+print loop" phrasing when `total` is large enough that volume alone
+plausibly explains the truncation; wired into both the Docker-path and
+unshare-path truncation errors.
+
+### 20. Timeout-to-kill latency could run ~2x the configured timeout
+**Found by:** the sandbox_score+docker_backend agent, live-instrumented
+with two independent repros (a `yes`-flooding grandchild, and a
+disk-fill-only variant with no stdout). On a wall-clock timeout,
+`bounded_communicate()` only *set a flag*; the actual kill happened only
+after it returned, delayed by up to two sequential 5-second
+thread-join grace periods if a (grand)child kept stdout/stderr open. A
+configured 10s timeout measured ~20.0s end-to-end. Not an escape (nothing
+was left orphaned), but a real tail-latency / DoS-amplification gap.
+
+Fixed: the wall-clock-timeout branch in `bounded_communicate()` now kills
+the process immediately, symmetric with the byte-cap branch (which
+already did). The existing infinite-loop-timeout test's bound was
+tightened from 60s to 20s as its own regression test.
+
+### 21. A compiler `PermissionError`'s own message text could leak a host path
+**Found by:** the sandbox_score+docker_backend agent. The already-fixed
+last-resort-handler traceback suppression (round 1, finding #6) is
+narrower than it looked: only `subprocess.TimeoutExpired` was caught
+around the kotlinc compile call, so a genuine `PermissionError` (e.g.
+from a bad `KOTLINC_PATH`) fell through to the generic last-resort
+handler, which doesn't scrub a real exception's own *message text* (only
+its traceback) -- and `PermissionError`'s message embeds the full path it
+failed on.
+
+Fixed: a new `except OSError as exc` branch around the compile
+`subprocess.run` call reports `f"failed to execute kotlinc
+({type(exc).__name__}): check that {Path(kotlinc_path).name!r} is a
+valid, executable kotlinc binary"` -- the error *type* and the
+binary's *basename*, never the raw exception text that would carry the
+full path. New regression test confirms the path is absent and
+`PermissionError` (the type) is present.
+
+### 22. Parser: several plausible header-formatting variants made a whole section vanish
+**Found by:** the investigate+providers agent (OWASP Top 10 for LLM
+Applications 2025, LLM02 Sensitive Information Disclosure), sweeping 17
+plausible header variants a model might produce. `_HEADER_RE` required
+0-3 leading `#`s and nothing else; a 4th-level heading (`#### SECRETS`),
+a blockquoted heading (`> ## SECRETS`), a closed ATX heading
+(`## SECRETS ##`), and a trailing period instead of a colon
+(`CONFIDENCE_NOTES.`) all failed to match -- demonstrated end-to-end: both
+a genuine secret and the genuine reconstructed function vanished from the
+report with zero error when the model nested its final answer one
+heading level deeper than expected.
+
+Fixed: `_HEADER_RE` now tolerates up to 6 `#`s (ATX's real max, not an
+arbitrary 3), an optional leading `>`, an optional trailing run of `#`s,
+and a trailing `.` as an alternative to `:`. Deliberately NOT widened to
+tolerate bullet/numbered-list-wrapped headers (e.g. `- ## SECRETS`) --
+considered and rejected as too permissive, risking false-positive header
+detection inside ordinary prose. New regression test covers all four
+variants in one response.
+
+### 23. Parser: an earlier "decoy" section could beat the model's real final answer
+**Found by:** the investigate+providers agent -- a sophisticated finding
+matching this project's own threat model directly. `_merge_scalar_section`
+(used for `RECONSTRUCTED_FUNCTION`/`CONFIDENCE_NOTES`) returned the
+*first* substantive occurrence of a repeated header, not the last.
+Demonstrated: a decoy string in the AI's own exploration narrative --
+explicitly labeled by the model itself as a decoy it's disregarding --
+beat the model's real, correctly-labeled, final answer, simply because it
+appeared first. Since app content under investigation is attacker-
+controlled by this project's own premise, a planted decoy resembling a
+section header is a realistic adversarial input, not a contrived one.
+
+Fixed: `_merge_scalar_section` now prefers the *last* substantive
+occurrence instead of the first -- the model is always instructed to give
+its authoritative answer last, so the last occurrence is both the most
+recent and the most trustworthy one. New regression test reproduces the
+decoy-then-real-answer pattern and asserts the real one wins.
+
+### 24. Parser: a secret value containing a literal `|` was silently truncated
+**Found by:** the investigate+providers agent. `_parse_kv_bullets` split
+unconditionally on every `|` in a line; a secret value shaped like
+`51|4a|2c|19` (a pipe-delimited byte list -- the prompt never specifies a
+sub-delimiter, so this is a plausible model choice, not a contrived
+edge case) was silently cut down to `"51"`, with the rest dropped and no
+error raised -- corrupting the one thing this tool's whole job is to
+report faithfully.
+
+Fixed: the split is now a regex that only treats `|` as a field separator
+when it's immediately followed by one of the section's own recognized
+keys and a `:` (e.g. `| location:`); a `|` anywhere else in a value is
+left alone. New regression test confirms a pipe-containing value survives
+intact alongside correctly-parsed `location`/`encoding` fields.
+
+### 25. Report: Unicode bidi-control characters passed through unescaped
+**Found by:** the investigate+providers agent (the "Trojan Source" class,
+CVE-2021-42574, verified independently against NVD before writing the
+fix). HTML-escaping alone never touches bidi-control characters (none is
+`<`, `>`, or `&`), so a value containing e.g. U+202E (RIGHT-TO-LEFT
+OVERRIDE) could make a viewer that applies bidi reordering display text
+whose visual order doesn't match its real content -- with no markup of
+any kind needed.
+
+Fixed: `_escape_cell` now strips the nine characters implicated in
+Trojan Source (LRE/RLE/PDF/LRO/RLO/LRI/RLI/FSI/PDI) outright, since none
+has any legitimate meaning in this tool's output. New regression test
+covers both a table cell and free-flowing text (confidence notes).
+
+### 26. Report: `[text](javascript:...)` link syntax wasn't neutralized
+**Found by:** the investigate+providers agent, confirmed against three
+real Markdown renderers. A value shaped like a Markdown link was only
+*accidentally* inert in a table cell (saved by cell-splitting and
+backtick-wrapping as a side effect of where it happened to be embedded,
+not by deliberate escaping) -- and turned out to be live-exploitable
+right now, not just in theory, in the one section that isn't
+backtick-wrapped: `_confidence_notes`, which rendered free text via a
+direct `html.escape` call rather than the shared cell-escaping helper.
+Verified against `python-markdown`: the escaped form renders as inert
+literal text, the unescaped form renders a real `<a href="javascript:...">`.
+
+Fixed: `_escape_cell` now also backslash-escapes `[` / `]`, so
+AI-controlled text can never form link syntax at all; `_confidence_notes`
+now routes through the shared `escape_markdown_text` instead of calling
+`html.escape` directly, closing the one place those protections were
+actually missing in practice. New regression test renders the result
+through a precise unescaped-link-syntax check (a naive substring check
+doesn't work here: an escaped `\]` still leaves the literal substring
+`](` sitting in the raw text, since the backslash precedes the bracket
+rather than removing it).
+
+### 27. `ClaudeCodeProvider` inherited the full host environment -- broadest instance of this leak class
+**Found by:** the investigate+providers agent, live, with this exact
+sandbox's *real* credentials: a fake `claude` binary harness confirmed
+`AWS_SECRET_ACCESS_KEY`, `AWS_ACCESS_KEY_ID`, `GH_TOKEN`, `GITHUB_TOKEN`,
+and `CLOUDSDK_AUTH_ACCESS_TOKEN` all reached the subprocess, since
+`ClaudeCodeProvider.run()` had no `env=` override at all -- same bug
+class as findings #4 and #14 (kotlinc, jadx), but broader: this one leaks
+on every ordinary successful run, not just a crash/error path, since
+there's no narrow "only visible in an error message" containment at all.
+
+Fixed: a new `_claude_subprocess_env()` builds a real allowlist (not a
+blank-plus-two-vars override like kotlinc/jadx get, since this
+subprocess has a genuine network need) -- `PATH`, `HOME` (so `claude`
+still finds the user's own `claude login` state), `ANTHROPIC_API_KEY`/
+`ANTHROPIC_AUTH_TOKEN`/`ANTHROPIC_BASE_URL`, and the standard proxy/CA-
+bundle variable families. Everything else, AWS/GH/CloudSDK credentials
+included, is stripped. New regression test confirms the exact leaked
+variables from the live finding are absent while the allowed ones survive.
+
+### 28. The AI-investigation subprocess had no tool restriction at all
+**Found by:** the investigate+providers agent (OWASP Top 10 for LLM
+Applications 2025, LLM06 Excessive Agency) -- flagged as a large, cheap
+win. The prompt only ever needs read-only exploration (per the
+`AttackerProvider` contract's own docstring), but the CLI invocation
+granted whatever its default tool set is.
+
+Fixed, after checking the real installed binary's own `--help` directly
+(found independently, going further than the reviewing agent's own
+narrower `--disallowedTools` suggestion): `--restricted --tools
+"Read,Grep,Glob"`. `--restricted` removes the code-running tools and
+WebFetch, ignores project/local settings files (relevant specifically
+because `source_dir` is attacker-controlled decompiled output -- a
+planted `.claude/settings.json` in it must not be able to grant itself
+more tools), confines file tools to the working directory, and refuses
+`bypassPermissions`; `--tools` then narrows the built-in set itself down
+to exactly `Read,Grep,Glob`, so `Write`/`Edit`/`NotebookEdit` (not
+covered by `--restricted`'s own removal) are excluded too. Verified live
+against the real installed binary: both flags are accepted and the
+invocation proceeds to the authentication stage, not a parse error.
+
+### 29. No output cap on the `claude` subprocess
+**Found by:** the investigate+providers agent -- same bug class as
+finding #5 (sandbox_score's own run step), just not reapplied here.
+`ClaudeCodeProvider` used `subprocess.run(..., capture_output=True)`,
+buffering unbounded output into this host process's own memory.
+
+Fixed: switched to `subprocess.Popen` plus the same `bounded_communicate`
+helper `sandbox_score/_io_limits.py` already provides (imported directly
+rather than duplicated -- see the comment in `providers.py`: unlike the
+small, simple, genuinely-per-module `_compile_env`/`_jadx_env` helpers,
+`bounded_communicate` is substantial, already-tested logic, including the
+timeout-kill-latency fix from finding #20, and duplicating it would mean
+carrying a second copy of that same bug surface forward). New regression
+test confirms a truncated result raises a clear `ProviderError`.
+
+### 30. jadx: a flag-shaped filename could be silently misread as a flag
+**Found by:** the decompile_filter agent, verified both ways. A file
+named exactly `--no-res` (a real jadx flag) passed as the APK path gets
+silently misread as that flag rather than as the input path, with no
+error; confirmed jadx has no `--` end-of-options marker to fall back on
+either (it makes things worse, not better, when tried).
+
+Fixed: `_run_jadx` now resolves `apk_path`/`out_dir` to absolute paths
+before building argv -- an absolute path always starts with `/`, which
+can never be parsed as a flag. New regression test uses a real file
+literally named `--no-res` and confirms the absolute form reaches argv.
+
+### 31. jadx version safety: two real CVEs, neither previously enforced
+**Found by:** the decompile_filter agent, who found jadx pinned at 1.5.1
+sits outside two real CVE ranges by luck, not by any enforced floor.
+Independently re-verified directly against NVD/OSV/the GitHub security
+advisories before writing the fix (not taken on the agent's word), which
+also surfaced a *second*, higher-severity CVE the agent hadn't found:
+
+- An un-numbered zip-slip path-traversal bug, fixed before 1.5.0.
+- **CVE-2026-54684** (CWE-22, CVSS 7.0): a malicious `.xapk` archive's
+  XAPK-loader plugin code can write entry contents outside the intended
+  unpack directory. Affects 1.5.2-1.5.5 inclusive, fixed in 1.5.6.
+  Directly reachable through this project's own invocation, since
+  `decompile_and_filter`'s own docstring says it accepts "any
+  jadx-supported archive", not just `.apk`.
+- **CVE-2026-42049** (CWE-94, CVSS 8.4, found independently while
+  verifying the above): Groovy code injection via a malicious
+  `AndroidManifest` `versionName`, when jadx's Gradle-project-export
+  feature is used and the exported project is then opened or built.
+  Affects every version below 1.5.6 -- a wider range than the CVE above --
+  but NOT reachable through this project's own invocation: `_run_jadx`
+  never requests a Gradle export and nothing here opens/builds one.
+
+Fixed with a version check that hard-blocks only what's directly
+reachable through this project's own usage (the pre-1.5.0 zip-slip bug
+and the CVE-2026-54684 range), and separately warns (without blocking)
+when running below the fully-recommended 1.5.6 floor otherwise -- hard-
+blocking on CVE-2026-42049 alone would stop every run on an otherwise-
+fine install over a feature this tool never invokes, including this
+project's own pinned dev/test version (1.5.1, which sits in the safe gap
+between the two blocked ranges but still gets the general upgrade
+warning). Fails open if the version can't be parsed at all. New
+regression tests cover version parsing, both blocked ranges, the warning
+case, the fully-safe case, and failing open on unparseable output.
+
+### 32. jadx had no network-namespace isolation or resource limits
+**Found by:** the decompile_filter agent -- "no network access at
+runtime" was only a code-comment claim, never enforced, and there was no
+CPU/memory rlimit at all.
+
+Fixed: `_run_jadx` now wraps the command in `unshare --net` when
+available (a fresh network namespace with no configured interfaces --
+mirrors `sandbox_score.py`'s own `_build_run_command`, minus
+`--setuid`/`--setgid`, since jadx must keep running as the invoking user
+to read/write the real APK path and out_dir the caller supplied), and a
+new `preexec_fn` applies `RLIMIT_CPU` (tied to the caller's own configured
+timeout), a generous `RLIMIT_AS` backstop (6GB -- a JVM reserves a lot of
+virtual address space up front, and a real APK can legitimately need a
+sizeable heap, so this guards against truly unbounded growth, not normal
+operation), and `RLIMIT_FSIZE` (200MB per file). Falls back to running
+jadx directly if `unshare` isn't on the host, same graceful-degradation
+style as `sandbox_score.py`. All three real jadx integration tests
+(decompile, filter, corrupt-input) still pass with this wrapping in
+place, confirming it doesn't interfere with real decompilation.
+
+### 33. `filter_noise_packages` had no containment check of its own
+**Found by:** the decompile_filter agent -- noted as defense-in-depth,
+not a live bug: jadx's own zip-slip handling and its not materializing
+zip-entry symlink metadata as real OS symlinks were both independently
+confirmed solid. But `filter_noise_packages` itself had no assertion
+that what it's about to unlink is actually inside `sources_dir`.
+
+Fixed: before unlinking a matched file, its resolved real path is
+checked against `sources_dir`'s own resolved real path; a mismatch raises
+`DecompileError` instead of deleting. This protects against a future jadx
+version or an alternate decompiler plugged in here with different
+guarantees, not just today's. New regression test plants a real symlink
+inside a noise-package directory pointing outside `sources_dir` and
+confirms it's refused, not deleted.
+
+### 34. No cap on the input archive's aggregate decompressed size
+**Found by:** the decompile_filter agent, live-demonstrated: 100 entries
+of 15MB each (each individually under jadx's own per-entry ratio/size
+detection) wrote 1.5GB to disk in two seconds from a 1.5MB input zip --
+nothing anywhere capped cumulative decompressed size, scaling to a
+multi-terabyte worst case given jadx's own 100,000-entry cap.
+
+Fixed: a new pre-flight check (`_check_decompressed_size`) sums every
+entry's *declared* size from the zip's central directory -- never by
+extracting anything -- before jadx ever runs, and refuses anything over
+2GB (generous for any legitimate real-world APK, far short of a
+disk-exhaustion size). Fails open if the input can't even be parsed as a
+zip, leaving that failure to jadx's own clearer error. New regression
+tests build real (if tiny-on-disk, highly-compressible) zips whose
+declared sizes exceed a small test cap, and confirm a normal archive
+under the cap is unaffected.
+
+## What's still deliberately NOT fixed (judgment calls for the user)
+
+Three items came up during this review that are genuine judgment calls,
+not clear-cut fixes, and are being surfaced for explicit sign-off rather
+than applied silently:
+
+- **The unshare fallback's ~41GB disk-fill gap.** The
+  sandbox_score+docker_backend agent live-reproduced 4,538 files
+  totaling ~40.8GB written in ~18 seconds through the unshare backend
+  (each file individually under the existing `RLIMIT_FSIZE` cap, which
+  only bounds any *one* file, not serial creation of many). The concrete
+  fix -- the parent is still root at fork time, so it could additionally
+  `unshare --mount` and bind a small size-capped tmpfs as the child's
+  working directory before the privilege drop, mirroring Docker's own
+  `--tmpfs ...,size=16m` -- is real but is also the riskiest, most
+  invasive change in this whole review, since it touches the only
+  sandbox backend that actually works in this cloud environment (Docker
+  itself is unreachable here).
+- **Deeper AI-subprocess sandboxing.** The quick wins (env allowlist,
+  `--restricted --tools`, output cap -- findings #27-29) are applied.
+  The bigger lift the investigate+providers agent also described --
+  reusing this project's own Docker hardening (read-only root, tmpfs
+  scratch, pids-limit/memory, non-root) with the network leg replaced by
+  a proxy-allowlist instead of `--network none` -- is not.
+- **Building out `ClaudeApiProvider` for real.** Still a documented stub.
+  The investigate+providers agent's own recommendation: build this one
+  out first if any (most portfolio-relevant, and the only stub where the
+  API-key-handling question actually bites), `CodexProvider` only if time
+  allows (near-copy of working code), `LocalProvider` correctly left as
+  a documented extension point.
+
+## Verification (this addendum)
+
+Every fix above has a dedicated regression test reproducing the original
+finding against the real, fixed code, plus the full pre-existing suite
+was re-run after each change. Final combined suite after this addendum:
+**112/112 passing** (up from 81/81 at the end of the live-CLI-audit
+addendum), including real jadx (now wrapped in `unshare --net` plus
+rlimits), real kotlinc compile-and-run, and real subprocess-level
+verification of the jadx env-leak fix using a harder technique (a
+truncated, genuinely-corrupt zip that forces a real non-zero exit code,
+rather than the simpler garbage-content input used to first verify that
+fix, which jadx tolerates with a soft warning and exit 0).

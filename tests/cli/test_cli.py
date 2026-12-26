@@ -237,6 +237,27 @@ def test_main_pipeline_stopped_exits_distinct_nonzero_code(tmp_path, capsys):
     assert "Pipeline stopped" in out_path.read_text()
 
 
+def test_report_is_written_even_when_out_path_parent_dir_does_not_exist_yet(tmp_path):
+    # A real review found this: on a successful (or jadx-reached) run,
+    # jadx's own -d work_dir call happens to create out_path's parent as a
+    # side effect, masking that _write_and_return never created it itself.
+    # The gap shows up specifically when the pipeline fails *before* jadx
+    # ever runs (here: a missing --apk, the most ordinary mistake there
+    # is) combined with an --out path whose directory doesn't exist yet
+    # (e.g. scripted/CI usage that creates its own run-specific output
+    # directory) -- previously this raised FileNotFoundError, uncaught,
+    # and wrote no report at all.
+    oracle_path = _oracle_path(tmp_path)
+    out_path = tmp_path / "brand_new_missing_dir" / "report.md"
+    assert not out_path.parent.exists()
+
+    outcome = cli.run(str(tmp_path / "does_not_exist.apk"), str(oracle_path), str(out_path))
+
+    assert out_path.exists(), "a report must be written even when --out's directory doesn't exist yet"
+    assert outcome.completed is False
+    assert "Pipeline stopped" in outcome.report
+
+
 def test_main_full_success_exits_zero(tmp_path, monkeypatch, capsys):
     apk_path = _build_fake_apk(tmp_path)
     oracle_path = _oracle_path(tmp_path)

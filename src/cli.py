@@ -160,6 +160,20 @@ def _failure_report(stage: str, exc: Exception, meta: dict, started: float) -> s
 
 
 def _write_and_return(out_path: str, report: str, completed: bool) -> RunOutcome:
+    # The "always write a report" guarantee used to only hold by accident:
+    # on a successful (or jadx-reached) run, jadx's own `-d work_dir` call
+    # happens to create work_dir's parent as a side effect, and work_dir's
+    # parent is usually the same directory as out_path's parent -- so the
+    # directory existed by the time this ran. An independent review found
+    # the gap this left: when the pipeline fails *before* jadx ever runs
+    # (e.g. a typo'd --apk path, the most ordinary mistake there is) and
+    # --out points into a not-yet-created directory (e.g. scripted/CI use
+    # like --out results/run-42/report.md before results/run-42/ exists),
+    # that side effect never happens and this write raised FileNotFoundError
+    # -- uncaught, past main()'s own last-resort handler, with NO report
+    # written at all. Same bug class as the stage-level "always writes a
+    # report" fixes elsewhere in this file, just one level further out.
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     Path(out_path).write_text(report)
     return RunOutcome(report=report, completed=completed)
 

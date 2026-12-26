@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -161,3 +162,50 @@ def test_real_jadx_raises_decompile_error_on_corrupt_input(tmp_path):
 
     with pytest.raises(DecompileError):
         decompile_and_filter(str(bogus), str(tmp_path / "out3"))
+
+
+def test_real_jadx_does_not_leak_env_secrets_on_a_genuine_nonzero_exit(
+    tmp_path, monkeypatch
+):
+    # Regression test for the jadx env-leak fix (_jadx_env in core.py),
+    # using a harder technique than a simple garbage-content "apk": a
+    # plain non-zip file makes jadx log a soft WARN and exit 0 (no
+    # sources produced, but not the result.returncode != 0 embedding path
+    # at all) -- confirmed by hand while first verifying this fix, and
+    # independently confirmed again by a later review, which found this
+    # specific technique (truncating an otherwise-valid zip so its
+    # central directory is corrupt) reliably forces a genuine non-zero
+    # exit, which is the actual path that embeds jadx's stdout/stderr
+    # into DecompileError's message.
+    good_zip = tmp_path / "good.zip"
+    with zipfile.ZipFile(good_zip, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "com/example/app/Main.class",
+            b"fake class bytes, not real bytecode, but long enough" * 50,
+        )
+    full_bytes = good_zip.read_bytes()
+    truncated = tmp_path / "truncated.apk"
+    truncated.write_bytes(full_bytes[: int(len(full_bytes) * 0.6)])
+
+    # A unique, controlled fake "secret" -- not a real credential of any
+    # kind -- so this test doesn't depend on whatever happens to be in
+    # this environment's real JAVA_TOOL_OPTIONS, and so a failure
+    # unambiguously proves THIS value leaked, not some coincidental
+    # substring.
+    fake_secret = "totally-fake-test-secret-4f9b2c"
+    monkeypatch.setenv(
+        "JAVA_TOOL_OPTIONS", f"-Dsome.internal.proxy.password={fake_secret}"
+    )
+
+    with pytest.raises(DecompileError) as exc_info:
+        decompile_and_filter(str(truncated), str(tmp_path / "out4"))
+
+    message = str(exc_info.value)
+    # Confirms this test actually exercised the returncode != 0 embedding
+    # path (the thing that makes the leak possible in the first place),
+    # not some earlier, unrelated failure.
+    assert "jadx failed with exit code" in message
+    assert fake_secret not in message, (
+        "JAVA_TOOL_OPTIONS's value must never reach a DecompileError "
+        "message, even on a genuine jadx parse failure"
+    )

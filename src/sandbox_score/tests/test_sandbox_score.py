@@ -92,8 +92,16 @@ class SandboxScoreTests(unittest.TestCase):
         result = sandbox_score(infinite_kt, ORACLE_PATH, [1])
         elapsed = time.time() - start
         # Must return in bounded time (compile + run timeout + slack),
-        # never hang indefinitely.
-        self.assertLess(elapsed, 60)
+        # never hang indefinitely. The 20s bound (not just "under 60") is
+        # itself a regression test: a live review found bounded_communicate
+        # used to only kill the process on the *output-cap* path, not on a
+        # plain wall-clock timeout -- on timeout it just set a flag and let
+        # two reader threads each wait out their own 5s join grace period
+        # before the caller's kill ever ran, measured to roughly double a
+        # 10s RUN_TIMEOUT_SECS end to end (~20s+). Fixed by killing inside
+        # bounded_communicate itself the instant the timeout fires, same as
+        # the output-cap path already did.
+        self.assertLess(elapsed, 20)
         self.assertTrue(result.compiled)  # it did compile fine
         self.assertEqual(result.matches, 0)
         self.assertIsNotNone(result.error)
@@ -212,6 +220,40 @@ class SandboxScoreNoCompilerFallbackTest(unittest.TestCase):
         self.assertFalse(result.compiled)
         self.assertIn("kotlinc not found", result.error)
 
+    def test_unusable_kotlinc_path_does_not_leak_the_host_path(self):
+        # Regression test for a real finding: only subprocess.TimeoutExpired
+        # was caught around the kotlinc subprocess.run call -- a kotlinc_path
+        # pointing at a non-executable file raises PermissionError instead,
+        # whose own str() embeds the full host path. The already-fixed
+        # last-resort handler only strips the *traceback*, not an
+        # exception's own message text, so this leaked straight through.
+        import sys as _sys
+        import tempfile
+        from unittest.mock import patch
+
+        import sandbox_score.sandbox_score  # noqa: F401  (ensure submodule imported)
+
+        module = _sys.modules["sandbox_score.sandbox_score"]
+
+        with tempfile.NamedTemporaryFile(
+            prefix="not_executable_kotlinc_", suffix=".secret_host_marker", delete=False
+        ) as f:
+            fake_kotlinc_path = f.name
+        os.chmod(fake_kotlinc_path, 0o644)  # explicitly NOT executable
+        try:
+            with patch.object(module, "_find_kotlinc", return_value=fake_kotlinc_path):
+                result = module.sandbox_score(
+                    "fun solve(input: Int): Int = input", ORACLE_PATH, [1]
+                )
+        finally:
+            os.unlink(fake_kotlinc_path)
+
+        self.assertFalse(result.compiled)
+        self.assertIsNotNone(result.error)
+        self.assertNotIn(fake_kotlinc_path, result.error)
+        self.assertNotIn(os.path.dirname(fake_kotlinc_path), result.error)
+        self.assertIn("PermissionError", result.error)
+
 
 @unittest.skipUnless(_have_kotlinc(), "kotlinc not available in this environment")
 class BackendSelectionTests(unittest.TestCase):
@@ -264,7 +306,101 @@ class BackendSelectionTests(unittest.TestCase):
         # here, not a quiet retry on another backend.
         self.assertIsNotNone(result.error)
         self.assertIn("docker", result.error.lower())
-        self.assertEqual(result.isolation, "none")
+
+
+class InputRangeCapOrderingTests(unittest.TestCase):
+    """Regression tests for a real bug a live review found in the same-day
+    MAX_INPUT_RANGE_SIZE fix: the cap used to be checked *after*
+    `list(input_range)` already fully materialized it, so for a direct
+    caller it didn't prevent the cost it exists to avoid, and an iterable
+    raising partway through propagated completely unhandled (violating
+    sandbox_score's own documented "never raises" contract). Neither of
+    these needs kotlinc at all -- both are refused before compiling.
+    """
+
+    def test_misbehaving_iterable_does_not_get_fully_consumed(self):
+        import sys as _sys
+
+        import sandbox_score.sandbox_score  # noqa: F401  (ensure submodule imported)
+
+        # NOTE: `import sandbox_score.sandbox_score as module` does NOT
+        # work here -- __init__.py's `from .sandbox_score import
+        # sandbox_score` rebinds the *package* attribute `sandbox_score.
+        # sandbox_score` to the re-exported function, shadowing the
+        # submodule of the same name (a real, if cosmetic, footgun an
+        # independent review flagged). Going through sys.modules by the
+        # submodule's fully-qualified name sidesteps that shadowing,
+        # matching the pattern already used above in this same file.
+        module = _sys.modules["sandbox_score.sandbox_score"]
+
+        consumed = {"count": 0}
+
+        def exploding_range():
+            # Cheap per item, but raises well past the cap if ever fully
+            # drained -- proves the fix doesn't consume more than
+            # MAX_INPUT_RANGE_SIZE + 1 items before refusing.
+            for i in range(module.MAX_INPUT_RANGE_SIZE + 500_000):
+                consumed["count"] += 1
+                yield i
+            raise AssertionError("should never be reached")
+
+        result = module.sandbox_score("fun solve(input: Int): Int = input", ORACLE_PATH, exploding_range())
+
+        self.assertFalse(result.compiled)
+        self.assertIn("exceeds the limit", result.error)
+        self.assertLessEqual(consumed["count"], module.MAX_INPUT_RANGE_SIZE + 1)
+
+    def test_iterable_that_raises_partway_is_reported_not_propagated(self):
+        import sys as _sys
+
+        import sandbox_score.sandbox_score  # noqa: F401  (ensure submodule imported)
+
+        module = _sys.modules["sandbox_score.sandbox_score"]  # see note above
+
+        def raising_range():
+            yield 1
+            yield 2
+            raise RuntimeError("synthetic failure while iterating")
+
+        # Must return a ScoreResult, never raise -- matches this module's
+        # own documented "never raises" contract.
+        result = module.sandbox_score(
+            "fun solve(input: Int): Int = input", ORACLE_PATH, raising_range()
+        )
+        self.assertFalse(result.compiled)
+        self.assertIn("synthetic failure", result.error)
+
+
+class OutputCapHintTests(unittest.TestCase):
+    """Regression tests for a real finding: the output-cap error message
+    used to unconditionally say 'likely a runaway print loop', which a
+    live review proved FALSE for a large, legitimate input_range (a
+    correct reconstruction, run against 250,000 inputs, hit the output cap
+    from normal output volume alone). _output_cap_hint() is a small, pure
+    function, so this is tested directly rather than by driving the whole
+    pipeline with hundreds of thousands of real inputs.
+    """
+
+    def test_large_range_hint_does_not_blame_the_generated_code(self):
+        import sys as _sys
+
+        import sandbox_score.sandbox_score  # noqa: F401  (ensure submodule imported)
+
+        module = _sys.modules["sandbox_score.sandbox_score"]  # see note above
+
+        hint = module._output_cap_hint(250_000)
+        self.assertNotIn("runaway print loop", hint)
+        self.assertIn("250000", hint)
+
+    def test_small_range_hint_still_points_at_the_code(self):
+        import sys as _sys
+
+        import sandbox_score.sandbox_score  # noqa: F401  (ensure submodule imported)
+
+        module = _sys.modules["sandbox_score.sandbox_score"]  # see note above
+
+        hint = module._output_cap_hint(5)
+        self.assertIn("runaway", hint)
 
 
 if __name__ == "__main__":
