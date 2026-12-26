@@ -266,6 +266,23 @@ def test_claude_subprocess_env_passes_through_temp_and_tmp(monkeypatch):
     assert env["TMP"] == r"C:\Users\real-user\AppData\Local\Temp"
 
 
+def test_claude_subprocess_env_passes_through_system_root(monkeypatch):
+    # Found live: the real `claude` CLI (built on Bun) refuses to do any
+    # networking on Windows without SystemRoot set -- "Bun needs this set
+    # in order for network requests to work" -- and this provider is
+    # nothing but network requests to the Anthropic API. Not a secret
+    # (it's just C:\Windows), same class as the TEMP/TMP fix above. Both
+    # casings checked since the allowlist match is case-sensitive against
+    # the real os.environ.
+    monkeypatch.setenv("SystemRoot", r"C:\Windows")
+    monkeypatch.setenv("SYSTEMROOT", r"C:\Windows")
+
+    env = _claude_subprocess_env()
+
+    assert env["SystemRoot"] == r"C:\Windows"
+    assert env["SYSTEMROOT"] == r"C:\Windows"
+
+
 def test_stub_providers_raise_not_implemented():
     with pytest.raises(NotImplementedError):
         CodexProvider().run("/src", "prompt")

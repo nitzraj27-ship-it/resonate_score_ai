@@ -978,3 +978,47 @@ from 118/118). Like findings #20-23, this was never caught by the
 4-agent review or anything run in this sandbox -- Linux's `Popen` never
 had this problem in the first place, which is exactly why testing on
 real Windows hardware mattered here.
+
+### 25. `claude` CLI refused to make network requests on Windows: missing `SystemRoot`
+
+**Found by:** the user's own Windows test, right after fix #24 got the
+`claude` CLI actually launching. It now ran, but exited with code 1:
+`error: The %SystemRoot% environment variable is not set. Bun needs this
+set in order for network requests to work.` The real `claude` CLI is
+built on Bun, which refuses to do any networking on Windows without
+`SystemRoot` set -- and the `claude-code` provider's entire job is
+network requests to the Anthropic API, so this failed on every attempt.
+
+Same bug class as finding #22 (`TEMP`/`TMP`): `_claude_subprocess_env()`'s
+allowlist is a real security fix (stripping real host credentials that
+were leaking), but it's not a secret-vs-everything-else split in
+practice -- it's missing several OS-required, non-secret variables that
+Linux never needed because Linux processes don't depend on them the way
+Windows ones do.
+
+**Fixed:** added `SystemRoot`/`SYSTEMROOT` (both casings -- the allowlist
+check is a case-sensitive match against the real `os.environ`, and this
+variable has been observed under either casing depending on context) to
+`_ALLOWED_ENV_VARS`.
+
+**Verification:** new test `test_claude_subprocess_env_passes_through_system_root`
+confirms both casings survive into the built env dict when set. Full
+suite: **120/120 passing** (up from 119/119). Like findings #20-24, this
+was invisible to the 4-agent review and this sandbox's own test suite --
+Linux has no such requirement -- and surfaced only because the user kept
+testing on real Windows hardware past each previous fix rather than
+stopping at the first one that looked plausible.
+
+**A pattern worth naming across findings #20-25:** every one of these six
+findings is the same root cause wearing a different coat -- an
+env-minimization fix that was correctly protecting against real credential
+leaks on Linux turned out to also strip several non-secret, OS-required
+variables that only matter on Windows (`resource`'s absence aside, which
+is a different mechanism entirely). None of this was guessable from this
+sandbox alone; each one needed a real Windows run to surface. If more
+"needs this to function, not a credential" variables turn up during the
+rest of this test (e.g. `windir`, `COMSPEC`, `USERPROFILE`/`APPDATA` for
+Node's own home-directory resolution), the fix is the same shape every
+time: add the specific variable to the relevant allowlist with a comment
+naming the live error that justified it, never widen to "pass everything
+through" as a shortcut.

@@ -86,6 +86,19 @@ _ALLOWED_ENV_VARS = frozenset(
         # /tmp is on Linux/Mac.
         "TEMP",
         "TMP",
+        # Found live: the real `claude` CLI is built on Bun, which refuses
+        # to do ANY networking on Windows without SystemRoot set --
+        # "error: The %SystemRoot% environment variable is not set. Bun
+        # needs this set in order for network requests to work." -- and
+        # the claude-code provider is, by definition, nothing but network
+        # requests to the Anthropic API. Same bug class as TEMP/TMP above:
+        # an OS path (C:\Windows), not a secret. Both casings included --
+        # _claude_subprocess_env()'s allowlist check is a plain, case-
+        # sensitive dict-key match against the real os.environ, and
+        # Windows processes have been observed setting this under either
+        # casing depending on context.
+        "SystemRoot",
+        "SYSTEMROOT",
     }
 )
 
