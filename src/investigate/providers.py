@@ -77,6 +77,14 @@ _ALLOWED_ENV_VARS = frozenset(
         "SSL_CERT_DIR",
         "CURL_CA_BUNDLE",
         "REQUESTS_CA_BUNDLE",
+        # Directory-path hints, not secrets -- same class of bug as the
+        # jadx/kotlinc env builders in the sibling packages, found by a
+        # live Windows run: a JVM (and, plausibly, this Node-based CLI's
+        # own temp-file handling) needs TEMP/TMP to find a writable temp
+        # directory on Windows, where there's no fixed fallback the way
+        # /tmp is on Linux/Mac.
+        "TEMP",
+        "TMP",
     }
 )
 

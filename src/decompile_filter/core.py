@@ -124,6 +124,19 @@ def _jadx_env() -> dict:
     jadx needs no network access (see this module's docstring) and no
     JVM tuning via env vars, so it gets the same minimal env as kotlinc:
     just enough to find a JVM, nothing inherited from the host otherwise.
+
+    TEMP/TMP: found missing by a live Windows run -- jadx's JVM startup
+    (jadx.core.utils.files.FileUtils.createTempRootDir) needs a writable
+    temp directory, resolved from the TEMP/TMP env vars on Windows. On
+    Linux/Mac this never came up because /tmp is a fixed OS path the JVM
+    falls back to regardless of any env var, so a minimal env with neither
+    set is still fine there -- but on Windows, with both absent, the JVM
+    fell back to %SystemRoot% (C:\\WINDOWS) instead, which an ordinary user
+    account can't write to, and jadx crashed with AccessDeniedException
+    before decompiling anything. TEMP/TMP are directory-path hints, not
+    secrets (unlike JAVA_TOOL_OPTIONS, which is why that one is zeroed
+    instead of passed through) -- passing them through where set poses no
+    leak risk and fixes this on every platform.
     """
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -131,9 +144,10 @@ def _jadx_env() -> dict:
         "JAVA_TOOL_OPTIONS": "",
         "_JAVA_OPTIONS": "",
     }
-    java_home = os.environ.get("JAVA_HOME")
-    if java_home:
-        env["JAVA_HOME"] = java_home
+    for var in ("JAVA_HOME", "TEMP", "TMP"):
+        value = os.environ.get(var)
+        if value:
+            env[var] = value
     return env
 
 

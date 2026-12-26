@@ -444,5 +444,30 @@ class OutputCapHintTests(unittest.TestCase):
         self.assertIn("runaway", hint)
 
 
+class CompileEnvWindowsCompatTests(unittest.TestCase):
+    """A live Windows run hit kotlinc's own JVM startup failing the same
+    way jadx's did (see the sibling test/fix in
+    tests/decompile_filter/test_filtering.py): _compile_env() not passing
+    through TEMP/TMP left the JVM with no writable temp directory to fall
+    back to on Windows (no fixed OS path there the way /tmp is on
+    Linux/Mac). TEMP/TMP are directory-path hints, not secrets -- no
+    reason to withhold them the way JAVA_TOOL_OPTIONS is."""
+
+    def test_compile_env_passes_through_temp_and_tmp(self):
+        from unittest.mock import patch
+
+        with patch.dict(
+            os.environ,
+            {
+                "TEMP": r"C:\Users\real-user\AppData\Local\Temp",
+                "TMP": r"C:\Users\real-user\AppData\Local\Temp",
+            },
+        ):
+            env = sandbox_score_module._compile_env()
+
+        self.assertEqual(env["TEMP"], r"C:\Users\real-user\AppData\Local\Temp")
+        self.assertEqual(env["TMP"], r"C:\Users\real-user\AppData\Local\Temp")
+
+
 if __name__ == "__main__":
     unittest.main()

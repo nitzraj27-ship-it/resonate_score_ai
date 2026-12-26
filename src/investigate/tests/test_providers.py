@@ -216,6 +216,22 @@ def test_claude_subprocess_env_strips_unrelated_credentials_and_keeps_allowed(
     assert env["HOME"] == "/home/real-user"
 
 
+def test_claude_subprocess_env_passes_through_temp_and_tmp(monkeypatch):
+    # Found missing by a live Windows run against the sibling jadx/kotlinc
+    # subprocesses (same minimal/allowlisted-env pattern, same gap): a JVM
+    # needs TEMP/TMP to find a writable temp dir on Windows, where there's
+    # no fixed fallback the way /tmp is on Linux/Mac. Not credentials (this
+    # repo's own security review was about secrets, not path hints), so
+    # added to the allowlist alongside that fix.
+    monkeypatch.setenv("TEMP", r"C:\Users\real-user\AppData\Local\Temp")
+    monkeypatch.setenv("TMP", r"C:\Users\real-user\AppData\Local\Temp")
+
+    env = _claude_subprocess_env()
+
+    assert env["TEMP"] == r"C:\Users\real-user\AppData\Local\Temp"
+    assert env["TMP"] == r"C:\Users\real-user\AppData\Local\Temp"
+
+
 def test_stub_providers_raise_not_implemented():
     with pytest.raises(NotImplementedError):
         CodexProvider().run("/src", "prompt")

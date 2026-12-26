@@ -251,6 +251,14 @@ def _compile_env() -> dict:
     Only pass through the small, specific set of variables kotlinc
     actually needs to find a JVM, exactly mirroring the run step's
     already-minimal env below -- nothing else from the host environment.
+
+    TEMP/TMP: found missing by a live Windows run against the sibling
+    jadx subprocess (same minimal-env pattern, same gap) -- the JVM's temp
+    directory setup needs TEMP/TMP on Windows, where there's no fixed
+    fallback path the way /tmp is on Linux/Mac; without them, kotlinc's
+    own JVM startup can fail the same way jadx's did. Not secrets (unlike
+    JAVA_TOOL_OPTIONS), just directory-path hints -- passing them through
+    where set is safe and fixes this on every platform.
     """
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -258,7 +266,7 @@ def _compile_env() -> dict:
         "JAVA_TOOL_OPTIONS": "",
         "_JAVA_OPTIONS": "",
     }
-    for var in ("JAVA_HOME", "KOTLIN_HOME"):
+    for var in ("JAVA_HOME", "KOTLIN_HOME", "TEMP", "TMP"):
         value = os.environ.get(var)
         if value:
             env[var] = value
@@ -781,9 +789,27 @@ def _execute_run_step(
                 _drop_privileges_and_limit_resources if resource is not None else None
             ),
             start_new_session=True,  # own process group, for group-kill on timeout
+            # PATH: was a hardcoded "/usr/bin:/bin" -- meaningless on
+            # Windows (wrong separator, wrong directories entirely; the
+            # launched `kotlin` launcher couldn't find `java` on it at
+            # all there). Pass the real PATH through instead, same as
+            # _compile_env()/_jadx_env() already do -- it's not a secret.
+            #
+            # TEMP/TMP: found missing by a live Windows run against the
+            # sibling jadx/kotlinc subprocesses (same gap, hit there
+            # first) -- without them, a JVM's temp-directory setup can
+            # fail outright on Windows (no fixed OS fallback the way
+            # /tmp is on Linux/Mac). Unlike those two helpers, this is
+            # the step that runs untrusted AI-generated code, and HOME is
+            # already deliberately redirected to sandbox_dir rather than
+            # the real one -- so TEMP/TMP are redirected there too,
+            # consistently, rather than handing this step the real host
+            # temp directory to write into.
             env={
-                "PATH": "/usr/bin:/bin",
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                 "HOME": sandbox_dir,
+                "TEMP": sandbox_dir,
+                "TMP": sandbox_dir,
                 "JAVA_TOOL_OPTIONS": "",
                 "_JAVA_OPTIONS": "",
             },

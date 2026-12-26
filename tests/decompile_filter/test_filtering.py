@@ -21,6 +21,7 @@ from decompile_filter.core import (
     DecompileError,
     _check_decompressed_size,
     _check_jadx_version,
+    _jadx_env,
     _jadx_isolation_preexec_fn,
     _parse_jadx_version,
     _run_jadx,
@@ -460,3 +461,20 @@ def test_filter_noise_packages_refuses_to_delete_outside_sources_dir_via_symlink
 def test_jadx_isolation_preexec_fn_returns_none_without_resource_module(monkeypatch):
     monkeypatch.setattr(core_module, "resource", None)
     assert _jadx_isolation_preexec_fn(600) is None
+
+
+def test_jadx_env_passes_through_temp_and_tmp(monkeypatch):
+    # A live Windows run hit jadx's own JVM startup failing with
+    # AccessDeniedException while trying to create a temp directory under
+    # C:\WINDOWS -- caused by _jadx_env() not passing through TEMP/TMP, so
+    # the JVM fell back to the Windows system directory instead of a real
+    # writable temp dir (no fixed OS fallback the way /tmp is on
+    # Linux/Mac). TEMP/TMP are directory-path hints, not secrets, so
+    # there's no reason to withhold them the way JAVA_TOOL_OPTIONS is.
+    monkeypatch.setenv("TEMP", r"C:\Users\real-user\AppData\Local\Temp")
+    monkeypatch.setenv("TMP", r"C:\Users\real-user\AppData\Local\Temp")
+
+    env = _jadx_env()
+
+    assert env["TEMP"] == r"C:\Users\real-user\AppData\Local\Temp"
+    assert env["TMP"] == r"C:\Users\real-user\AppData\Local\Temp"

@@ -820,3 +820,64 @@ tests can fully simulate Windows itself (genuinely missing `unshare`/
 rlimits there is a real environment difference, not something a monkeypatch
 on Linux can stand in for), but they do prove the crash is gone and the
 fallback path is sound.
+
+### 22. jadx/kotlinc/claude subprocess env builders didn't pass through TEMP/TMP
+
+**Found by:** the user's own continued Windows testing, immediately after
+finding #20/#21 above. With the import/preexec_fn crashes fixed, jadx ran
+but failed differently:
+
+```
+java.nio.file.AccessDeniedException: C:\WINDOWS\jadx-instance-17731040040425950201
+Caused by: jadx.core.utils.exceptions.JadxRuntimeException: Failed to create temp root directory
+ERROR: JAVA_HOME is set to an invalid directory: ...
+```
+
+(The `JAVA_HOME` message was a separate, pre-existing misconfiguration on
+the user's own machine -- an old system-wide value pointing at Android
+Studio's own `bin` folder instead of a real JDK -- fixed on their end by
+pointing it at their actual OpenJDK install, not a code change here.)
+
+The `C:\WINDOWS\...` one is a real bug in this codebase: `_jadx_env()`,
+`_compile_env()`, and the hardcoded run-step env dict in
+`sandbox_score.py`, plus `_claude_subprocess_env()`'s `_ALLOWED_ENV_VARS`
+in `providers.py`, all build a minimal/allowlisted environment that never
+included `TEMP`/`TMP`. On Linux/Mac this never surfaced because `/tmp` is
+a fixed OS path the JVM (and most tools) fall back to regardless of any
+env var -- the whole 4-agent review and everything before it was built
+and verified only against that assumption. On Windows there is no such
+fixed fallback: a JVM's temp-directory setup genuinely depends on
+`TEMP`/`TMP`, and without them jadx's JVM fell back to `%SystemRoot%`
+(`C:\WINDOWS`), which an ordinary user account can't write to.
+
+Fixed in all four places:
+- `decompile_filter.core._jadx_env()` and
+  `sandbox_score.sandbox_score._compile_env()` now pass through
+  `TEMP`/`TMP` where set, alongside the existing `JAVA_HOME`/
+  `KOTLIN_HOME` handling.
+- `sandbox_score.sandbox_score`'s unshare-fallback run-step env dict (the
+  step that executes untrusted AI-generated code) also had a second,
+  separate bug: a literal hardcoded `"PATH": "/usr/bin:/bin"`, meaningless
+  on Windows. Changed to `os.environ.get("PATH", "/usr/bin:/bin")`,
+  matching the other two builders. For `TEMP`/`TMP` specifically, this
+  step deliberately redirects them to `sandbox_dir` (the same isolated
+  directory `HOME` is already redirected to there) rather than passing
+  through the real host temp directory -- consistent with that existing
+  isolation choice, not just a copy of the other two fixes.
+- `investigate.providers._ALLOWED_ENV_VARS` gained `TEMP`/`TMP` too, for
+  the `claude` CLI subprocess (a Node-based CLI that plausibly has the
+  same need, though not yet confirmed live the way the other three were --
+  flagged here in case it surfaces once the user reaches that stage).
+
+None of these are secrets -- directory-path hints only, unlike
+`JAVA_TOOL_OPTIONS`/`_JAVA_OPTIONS`, which stay zeroed everywhere.
+
+**Verification:** three new regression tests, one per fixed function
+(`_jadx_env`, `_compile_env`, `_claude_subprocess_env`), each asserting
+`TEMP`/`TMP` survive into the built env dict when set. Full suite:
+**117/117 passing** (up from 114/114). This whole finding -- unlike
+everything before it in this document -- was never caught by the 4-agent
+review or any test run in this sandbox; it only surfaced because the user
+tested on real Windows hardware, which is exactly why that test was worth
+doing rather than treating the Linux-only verification above as
+sufficient on its own.
