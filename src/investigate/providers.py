@@ -162,13 +162,11 @@ class ClaudeCodeProvider:
         # real --help text rather than trusting that recommendation's
         # narrower --disallowedTools suggestion at face value.
         #
-        # The "--" here is defense-in-depth, not a fix for a current bug:
-        # today `prompt` is always PROMPT_TEMPLATE/build_prompt()'s fixed
-        # output, never attacker/user-controlled text. An independent
-        # review flagged that without "--", a future caller passing a
-        # prompt starting with "-" could have it misread as a CLI flag
-        # rather than the prompt text. Verified the real `claude` CLI
-        # accepts "-- " after "-p" (the prompt still reaches it normally).
+        # (The prompt used to be passed as a trailing "--", prompt CLI
+        # argument here, with "--" as defense-in-depth against it being
+        # misread as a flag. That delivery mechanism was replaced -- see
+        # the comment above cmd's new definition below -- so the prompt
+        # no longer appears in argv at all, and the "--" concern is moot.)
         #
         # Resolve self.binary via shutil.which() first rather than handing
         # the bare name straight to Popen. Found live on Windows: `claude`
@@ -194,20 +192,41 @@ class ClaudeCodeProvider:
                 "Claude Code CLI to use the claude-code provider."
             )
 
+        # The prompt travels over stdin, not as a trailing CLI argument.
+        #
+        # Found live on Windows (finding #27, REASONING.md): shutil.which()
+        # resolves "claude" to claude.cmd there -- an npm shim batch file,
+        # not a native .exe. subprocess.Popen invoking a .bat/.cmd file is
+        # documented upstream (CPython's own bug tracker) to behave as if
+        # shell=True regardless of how the args are passed: Windows routes
+        # it through cmd.exe, which re-parses the whole command line using
+        # its OWN escaping rules -- a different dialect than the VC++/
+        # CreateProcess rules Python's list2cmdline correctly implements
+        # for native executables. Our prompt is long, multi-line, and full
+        # of characters cmd.exe treats specially (markdown "|" field
+        # separators, "<>", embedded newlines). Passed as a trailing argv
+        # string, cmd.exe's reparse mangled it: the real claude CLI ran
+        # successfully (no crash) but received only a fragment, and
+        # responded asking what the task was instead of investigating.
+        #
+        # stdin sidesteps this entirely -- it's a raw byte/text stream,
+        # never subject to any shell/cmd.exe command-line splitting, no
+        # matter whether the resolved binary is a native .exe or a batch
+        # shim. It's also the officially documented way to feed `claude
+        # -p` a prompt (verified: code.claude.com/docs/en/headless --
+        # "echo '...' | claude -p" with no trailing prompt argument).
         cmd = [
             resolved_binary,
             "-p",
             "--restricted",
             "--tools",
             "Read,Grep,Glob",
-            "--",
-            prompt,
         ]
         try:
             proc = subprocess.Popen(
                 cmd,
                 cwd=source_dir,
-                stdin=subprocess.DEVNULL,  # non-interactive: never wait on stdin
+                stdin=subprocess.PIPE,  # the prompt is written here, see above
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -224,7 +243,7 @@ class ClaudeCodeProvider:
 
         try:
             result = bounded_communicate(
-                proc, None, self.timeout_s, self.max_output_bytes
+                proc, prompt, self.timeout_s, self.max_output_bytes
             )
         except Exception as exc:
             try:

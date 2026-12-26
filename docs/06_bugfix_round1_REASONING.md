@@ -1068,3 +1068,61 @@ confirms the raw text appears in the raised message. Full suite:
 re-run and paste back whatever this snippet now shows, so the real root
 cause (prompt, mode, or something else) can be diagnosed from actual
 data instead of guessed.
+
+## Finding #27: the real root cause behind #26 -- argv to a `.cmd` shim gets re-parsed by cmd.exe on Windows
+
+The user re-ran after #26 and the snippet it surfaced made the real cause
+obvious: Claude Code's response opened with *"Your message describes the
+folder but doesn't include a task. What would you like me to find or
+do?"*, followed by a generic folder skim and -- tellingly -- a question
+about whether this was an authorised security test. That's not a model
+refusal or a prompt-wording problem: `EXPLORATION_TASK`/`OUTPUT_CONTRACT`
+in `prompt.py` are an explicit, clearly-stated task ("Your goals: 1. Find
+any hardcoded secrets... 2. Find the class(es)..."). Something was
+destroying the prompt's content before Claude Code ever saw it.
+
+**Root cause:** `ClaudeCodeProvider.run()` passed `prompt` as a trailing
+CLI argument (`[..., "--", prompt]`). On the user's Windows machine,
+`shutil.which("claude")` (added in finding #24) resolves to `claude.cmd`
+-- an npm shim batch file, not a native `.exe`. Per CPython's own bug
+tracker, `subprocess.Popen` invoking a `.bat`/`.cmd` file "always acts as
+if shell=True" regardless of how args are passed: Windows silently routes
+the call through `cmd.exe`, which re-parses the entire command line using
+its own escaping rules -- a different dialect from the VC++/CreateProcess
+rules Python's `list2cmdline` correctly implements for native
+executables (`subprocess.list2cmdline assumes VC++ rules... cmd's
+parsing rules are very different`, per a Python core developer on the
+docs tracker). Our prompt is long, multi-line, and full of exactly the
+characters cmd.exe treats specially: `|` as a field separator in the
+bullet formats, `<>` angle brackets, embedded newlines. Passed as a
+trailing argv string to a batch file, cmd.exe's reparse mangled it down
+to a fragment -- consistent with Claude Code receiving something that
+read like a bare folder description with no instruction attached.
+
+This bug could not have surfaced before finding #24: before that fix,
+`claude` wasn't found on Windows at all, so the pipeline never got far
+enough to reach this failure mode. Fixing #24 got the CLI invocation
+working; this finding is what showed up immediately behind it, on the
+very first real end-to-end run.
+
+**Fixed:** stopped passing `prompt` as a CLI argument entirely. It now
+travels over stdin: `cmd` drops `"--", prompt`; `stdin=subprocess.DEVNULL`
+became `stdin=subprocess.PIPE`; `bounded_communicate(proc, None, ...)`
+became `bounded_communicate(proc, prompt, ...)` (the stdin-writing
+background-thread plumbing already existed in `_io_limits.py`, it just
+had never been given a payload here). stdin is a raw byte/text stream,
+never subject to shell/cmd.exe command-line splitting, regardless of
+whether the resolved binary is a native executable or a batch shim. This
+is also the officially documented way to feed `claude -p` a prompt
+(`code.claude.com/docs/en/headless`: `echo "..." | claude -p`, no
+trailing prompt argument, stdin is read and used directly).
+
+**Verification:** `test_claude_code_provider_success` updated to assert
+the new argv shape (no trailing prompt), `stdin=subprocess.PIPE`, and
+that `bounded_communicate` receives the prompt as its `stdin_payload`
+argument rather than `None`. Full suite: **121/121 passing**. Documented
+in `README.md`'s new "How providers are handled" section as the lesson
+for whoever builds out `CodexProvider` next -- if that provider also
+shells out to a CLI that resolves to a Windows batch/shell shim, prefer
+stdin delivery from the start rather than rediscovering this the same
+way.

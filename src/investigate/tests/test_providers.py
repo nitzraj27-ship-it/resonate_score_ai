@@ -54,10 +54,12 @@ def test_claude_code_provider_success(monkeypatch):
     def fake_popen(cmd, cwd, stdin, stdout, stderr, text, env):
         captured["cmd"] = cmd
         captured["cwd"] = cwd
+        captured["stdin"] = stdin
         captured["env"] = env
         return _FakeProc(returncode=0)
 
     def fake_bounded_communicate(proc, stdin_payload, timeout_secs, max_bytes):
+        captured["stdin_payload"] = stdin_payload
         return BoundedCommunicateResult(
             stdout="final answer", stderr="", timed_out=False, truncated=False
         )
@@ -83,19 +85,21 @@ def test_claude_code_provider_success(monkeypatch):
     # --restricted + --tools "Read,Grep,Glob": narrows the CLI to
     # read-only exploration only (verified against the real installed
     # binary's own --help; see providers.py for the full rationale).
-    # "--" marks end-of-options so the prompt is never misread as a flag
-    # (defense-in-depth: today the prompt is always a fixed template, but
-    # this is cheap insurance against a future untrusted-prompt caller).
+    # No trailing prompt argument any more (finding #27, REASONING.md):
+    # a long multi-line prompt passed as argv got mangled on Windows when
+    # `claude` resolved to the claude.cmd batch shim, since cmd.exe
+    # re-parses argv with its own escaping rules. The prompt now travels
+    # over stdin instead, which is never subject to that re-parsing.
     assert captured["cmd"] == [
         "claude",
         "-p",
         "--restricted",
         "--tools",
         "Read,Grep,Glob",
-        "--",
-        "do the thing",
     ]
     assert captured["cwd"] == "/src"
+    assert captured["stdin"] == subprocess.PIPE
+    assert captured["stdin_payload"] == "do the thing"
     # Regression test for a real finding: the subprocess used to inherit
     # the full host environment with no env= override at all, including
     # this exact sandbox's real AWS/GH/CloudSDK credentials.
