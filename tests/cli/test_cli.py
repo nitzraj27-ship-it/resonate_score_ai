@@ -86,14 +86,15 @@ def test_bad_provider_id_still_produces_a_written_report(tmp_path, monkeypatch):
     oracle_path = _oracle_path(tmp_path)
     out_path = tmp_path / "report.md"
 
-    report = cli.run(
+    outcome = cli.run(
         str(apk_path), str(oracle_path), str(out_path), provider_id="totally-unknown-provider"
     )
 
     assert out_path.exists(), "a report must be written even for a bad --provider value"
-    assert "Pipeline stopped" in report
-    assert "Unknown provider id" in report
-    assert out_path.read_text() == report
+    assert outcome.completed is False, "a mid-pipeline stop must not be reported as completed"
+    assert "Pipeline stopped" in outcome.report
+    assert "Unknown provider id" in outcome.report
+    assert out_path.read_text() == outcome.report
 
 
 def test_pathologically_long_apk_name_still_produces_a_written_report(tmp_path):
@@ -103,22 +104,24 @@ def test_pathologically_long_apk_name_still_produces_a_written_report(tmp_path):
     oracle_path = _oracle_path(tmp_path)
     out_path = tmp_path / "report.md"
 
-    report = cli.run(str(long_apk_path), str(oracle_path), str(out_path))
+    outcome = cli.run(str(long_apk_path), str(oracle_path), str(out_path))
 
     assert out_path.exists(), "a report must be written even for a pathological filename"
-    assert "Pipeline stopped" in report
+    assert outcome.completed is False
+    assert "Pipeline stopped" in outcome.report
 
 
 def test_failure_report_never_contains_internal_task_labels(tmp_path):
     oracle_path = _oracle_path(tmp_path)
     out_path = tmp_path / "report.md"
 
-    report = cli.run(str(tmp_path / "does_not_exist.apk"), str(oracle_path), str(out_path))
+    outcome = cli.run(str(tmp_path / "does_not_exist.apk"), str(oracle_path), str(out_path))
 
-    assert "Task A" not in report
-    assert "Task B" not in report
-    assert "Task C" not in report
-    assert "contract" not in report.lower()
+    assert outcome.completed is False
+    assert "Task A" not in outcome.report
+    assert "Task B" not in outcome.report
+    assert "Task C" not in outcome.report
+    assert "contract" not in outcome.report.lower()
 
 
 def test_report_shows_only_apk_basename_not_full_host_path(tmp_path, monkeypatch):
@@ -128,12 +131,13 @@ def test_report_shows_only_apk_basename_not_full_host_path(tmp_path, monkeypatch
 
     monkeypatch.setattr(cli, "make_provider", lambda provider_id: MockProvider(_CANNED_RESPONSE))
 
-    report = cli.run(str(apk_path), str(oracle_path), str(out_path))
+    outcome = cli.run(str(apk_path), str(oracle_path), str(out_path))
 
-    assert "app-release.apk" in report
+    assert outcome.completed is True
+    assert "app-release.apk" in outcome.report
     # the full absolute path (specifically its parent directory names)
     # must not appear in the report, only the filename
-    assert str(apk_path.parent) not in report
+    assert str(apk_path.parent) not in outcome.report
 
 
 def test_successful_run_end_to_end_with_mock_provider(tmp_path, monkeypatch):
@@ -143,8 +147,112 @@ def test_successful_run_end_to_end_with_mock_provider(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cli, "make_provider", lambda provider_id: MockProvider(_CANNED_RESPONSE))
 
-    report = cli.run(str(apk_path), str(oracle_path), str(out_path), input_range=range(0, 20))
+    outcome = cli.run(str(apk_path), str(oracle_path), str(out_path), input_range=range(0, 20))
 
-    assert "# Exposure Report" in report
-    assert "Pipeline stopped" not in report
-    assert "20/20 inputs matched (100.0%)" in report
+    assert outcome.completed is True
+    assert "# Exposure Report" in outcome.report
+    assert "Pipeline stopped" not in outcome.report
+    assert "20/20 inputs matched (100.0%)" in outcome.report
+
+
+# ---------------------------------------------------------------------------
+# main()/argparse entry-point tests.
+#
+# Every test above calls cli.run() directly -- a live audit of this branch
+# found that NOTHING exercised cli.main() itself (argparse parsing, exit
+# codes, stdout/stderr) before this. These go through main() exactly as a
+# real invocation of `python cli.py ...` would, with argv as a flat list of
+# strings, the same real jadx/javac/jar toolchain, and MockProvider patched
+# in only because no authenticated claude/codex CLI exists in this sandbox.
+# ---------------------------------------------------------------------------
+
+
+def test_main_missing_required_apk_arg_exits_usage_error(capsys):
+    # NOTE: argparse's own required-argument check calls parser.error(),
+    # which calls sys.exit() directly -- it raises SystemExit rather than
+    # letting main() return normally. This differs from our own checks
+    # below (--input-range validation), which return EXIT_USAGE_ERROR as a
+    # plain value. Both produce the same real process exit code for an
+    # actual `python cli.py ...` invocation (`raise SystemExit(main())`
+    # handles a returned int the same as a raised SystemExit), but calling
+    # main() in-process -- as this test, or any future embedding, does --
+    # has to handle both shapes. Worth flagging: this split is a minor
+    # inconsistency worth unifying if cli.py is ever embedded as a library
+    # rather than only invoked as a subprocess.
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["--oracle", "whatever.py"])
+
+    assert exc_info.value.code == cli.EXIT_USAGE_ERROR
+    assert "--apk" in capsys.readouterr().err
+
+
+def test_main_malformed_input_range_exits_usage_error(tmp_path, capsys):
+    apk_path = _build_fake_apk(tmp_path)
+    oracle_path = _oracle_path(tmp_path)
+
+    exit_code = cli.main(
+        [
+            "--apk", str(apk_path),
+            "--oracle", str(oracle_path),
+            "--input-range", "not-a-range",
+        ]
+    )
+
+    assert exit_code == cli.EXIT_USAGE_ERROR
+    assert "START:STOP" in capsys.readouterr().err
+
+
+def test_main_oversized_input_range_is_refused_before_touching_the_apk(tmp_path, capsys):
+    # Deliberately points at an APK that doesn't exist: if this is refused
+    # for being oversized (not for a missing file), we've proven the size
+    # check runs before any decompile/investigate work is attempted.
+    exit_code = cli.main(
+        [
+            "--apk", str(tmp_path / "does_not_exist.apk"),
+            "--oracle", str(tmp_path / "also_missing.py"),
+            "--input-range", f"0:{cli.MAX_INPUT_RANGE_SIZE + 1}",
+        ]
+    )
+
+    err = capsys.readouterr().err
+    assert exit_code == cli.EXIT_USAGE_ERROR
+    assert "exceeds" in err and "limit" in err
+
+
+def test_main_pipeline_stopped_exits_distinct_nonzero_code(tmp_path, capsys):
+    oracle_path = _oracle_path(tmp_path)
+    out_path = tmp_path / "report.md"
+
+    exit_code = cli.main(
+        [
+            "--apk", str(tmp_path / "does_not_exist.apk"),
+            "--oracle", str(oracle_path),
+            "--out", str(out_path),
+        ]
+    )
+
+    assert exit_code == cli.EXIT_PIPELINE_STOPPED
+    assert exit_code not in (cli.EXIT_OK, cli.EXIT_USAGE_ERROR)
+    assert out_path.exists(), "a report must still be written"
+    assert "Pipeline stopped" in out_path.read_text()
+
+
+def test_main_full_success_exits_zero(tmp_path, monkeypatch, capsys):
+    apk_path = _build_fake_apk(tmp_path)
+    oracle_path = _oracle_path(tmp_path)
+    out_path = tmp_path / "report.md"
+
+    monkeypatch.setattr(cli, "make_provider", lambda provider_id: MockProvider(_CANNED_RESPONSE))
+
+    exit_code = cli.main(
+        [
+            "--apk", str(apk_path),
+            "--oracle", str(oracle_path),
+            "--out", str(out_path),
+            "--input-range", "0:20",
+        ]
+    )
+
+    assert exit_code == cli.EXIT_OK
+    assert "Report written to" in capsys.readouterr().out
+    assert "Pipeline stopped" not in out_path.read_text()

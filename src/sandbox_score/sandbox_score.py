@@ -74,6 +74,20 @@ MAX_RUN_OUTPUT_BYTES = DEFAULT_MAX_OUTPUT_BYTES  # combined stdout+stderr cap
 RUN_TIMEOUT_SECS = 10  # wall-clock budget for running the compiled program
                         # against the *entire* input_range in one process
 
+# Hard ceiling on len(input_range). An independent review found that
+# --input-range is parsed straight from CLI text (two int()s, no upper
+# bound) and immediately materialized as `list(input_range)` then joined
+# into one stdin string -- all in THIS (host) process's memory, before any
+# sandbox boundary is even reached. A range like 0:5_000_000_000 would
+# attempt to build a many-GB string purely from one CLI flag. 2,000,000 is
+# ~100x the default (20,001) -- generous for real use, far short of a
+# host-memory-exhaustion size. cli.py also rejects an oversized range
+# early (before decompiling/investigating anything), but the check is
+# repeated here, returning a normal ScoreResult rather than raising, so
+# this function's documented "never raises" contract holds for anyone
+# calling it directly instead of through the CLI.
+MAX_INPUT_RANGE_SIZE = 2_000_000
+
 RLIMIT_CPU_SECS = 10          # CPU seconds for the run
 RLIMIT_AS_BYTES = 3 * 1024 * 1024 * 1024  # 3GB address space -- the JVM
 # reserves a lot of *virtual* address space up front (heap + metaspace +
@@ -315,6 +329,20 @@ def _build_run_command(jar_or_class_dir: str, kotlinc_path: str) -> list[str]:
 def sandbox_score(kotlin_fn: str, oracle_module: str, input_range: Iterable[int]) -> ScoreResult:
     inputs = list(input_range)
     total = len(inputs)
+
+    if total > MAX_INPUT_RANGE_SIZE:
+        return ScoreResult(
+            total=total,
+            matches=0,
+            mismatches=[],
+            compiled=False,
+            error=(
+                f"input_range has {total} values, which exceeds the "
+                f"{MAX_INPUT_RANGE_SIZE} limit. Refusing to materialize this many "
+                "values in memory before any sandboxing applies -- use a smaller "
+                "range, or run multiple smaller ranges."
+            ),
+        )
 
     # 1. Load the oracle. If this fails, it's our own setup that's broken,
     #    not the untrusted code's fault -- but we still never want to raise

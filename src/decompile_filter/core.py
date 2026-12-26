@@ -60,6 +60,35 @@ def _resolve_jadx_executable() -> str:
     )
 
 
+def _jadx_env() -> dict:
+    """Environment for the jadx subprocess.
+
+    jadx is itself a JVM program, so (confirmed live) it emits the exact
+    same "Picked up JAVA_TOOL_OPTIONS: ..." banner that kotlinc does --
+    this project's own build env sets that variable to an internal proxy
+    configuration. jadx was previously launched with no `env=` override at
+    all, i.e. the *entire* host environment, inherited silently. Since
+    jadx's stdout/stderr get embedded verbatim into DecompileError's
+    message on any failure (bad/corrupt APK, unsupported format, etc.) ->
+    the user-facing exposure report, this is the same leak kotlinc had,
+    just in a second location that earlier review missed.
+
+    jadx needs no network access (see this module's docstring) and no
+    JVM tuning via env vars, so it gets the same minimal env as kotlinc:
+    just enough to find a JVM, nothing inherited from the host otherwise.
+    """
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "JAVA_TOOL_OPTIONS": "",
+        "_JAVA_OPTIONS": "",
+    }
+    java_home = os.environ.get("JAVA_HOME")
+    if java_home:
+        env["JAVA_HOME"] = java_home
+    return env
+
+
 def _run_jadx(
     apk_path: str,
     out_dir: str,
@@ -77,6 +106,7 @@ def _run_jadx(
             capture_output=True,
             text=True,
             timeout=timeout_seconds,
+            env=_jadx_env(),
         )
     except FileNotFoundError as exc:
         raise DecompileError(f"jadx executable not runnable: {exc}") from exc

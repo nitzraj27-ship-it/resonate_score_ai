@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import sys
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -33,12 +34,43 @@ from investigate import (  # noqa: E402
     investigate,
     make_provider,
 )
-from sandbox_score.sandbox_score import ScoreResult, sandbox_score  # noqa: E402
+from sandbox_score.sandbox_score import (  # noqa: E402
+    MAX_INPUT_RANGE_SIZE,
+    ScoreResult,
+    sandbox_score,
+)
+
+# Exit codes for main(). Distinguishing these three matters for anyone
+# scripting/CI-ing this tool: a live run audit found that a mid-pipeline
+# failure (bad decompile, bad provider, etc.) and a genuine full success
+# both returned exit 0 -- the only difference was text inside the report
+# -- so a caller checking $? alone couldn't tell a failed investigation
+# from a successful one.
+EXIT_OK = 0
+EXIT_USAGE_ERROR = 2  # bad CLI arguments (argparse itself, or our own checks)
+EXIT_PIPELINE_STOPPED = 3  # a report WAS written, but the pipeline didn't
+# complete (decompile/investigate failed, or scoring was refused) -- see
+# the report for which stage and why.
 
 
 class CliError(Exception):
     """Raised for any failure the CLI should report cleanly (no traceback
     dump) rather than let bubble up as an unhandled exception."""
+
+
+@dataclass
+class RunOutcome:
+    """What a pipeline run produced, plus whether it actually completed.
+
+    report is always populated (and always already written to disk) --
+    completed distinguishes a genuine full success from a cleanly-reported
+    mid-pipeline stop, which the report text alone previously left only to
+    convention ("Pipeline stopped" substring), with nothing structured for
+    main() to key an exit code off of.
+    """
+
+    report: str
+    completed: bool
 
 
 def run(
@@ -47,10 +79,10 @@ def run(
     out_path: str,
     provider_id: str = "claude-code",
     input_range=range(0, 20001),
-) -> str:
+) -> RunOutcome:
     """Runs the full pipeline once and writes the Markdown report to
-    out_path. Returns the report text too, for callers/tests that don't
-    want to re-read the file.
+    out_path. Returns a RunOutcome (report text + whether it completed),
+    for callers/tests that don't want to re-read the file.
 
     Every stage's failure -- expected (DecompileError/InvestigationError)
     or not (anything else: a bad --provider value, a pathologically long
@@ -83,6 +115,7 @@ def run(
         return _write_and_return(
             out_path,
             _failure_report("decompiling the APK", exc, meta, started),
+            completed=False,
         )
 
     try:
@@ -92,17 +125,24 @@ def run(
         return _write_and_return(
             out_path,
             _failure_report("investigating the decompiled source", exc, meta, started),
+            completed=False,
         )
 
     score: ScoreResult = sandbox_score(
         investigation.reconstructed_function, oracle_module, input_range
     )
-    # sandbox_score never raises on bad/hostile Kotlin -- a broken
-    # reconstruction is a valid, reportable result, not an error to catch.
+    # sandbox_score never raises, even on bad/hostile Kotlin or an
+    # oversized input_range -- a low/zero score, a compile failure, or a
+    # refused oversized range are all valid, *reportable* results (the
+    # tool did its job and said so honestly), not pipeline failures.
+    # completed=True reflects that we reached a full report with a score
+    # section, regardless of what that score says -- "the investigation
+    # scored badly" and "the tool crashed before investigating" are
+    # different things, and only the latter should change the exit code.
 
     meta["duration_s"] = round(time.monotonic() - started, 1)
     report = generate_report(investigation, score, meta)
-    return _write_and_return(out_path, report)
+    return _write_and_return(out_path, report, completed=True)
 
 
 def _failure_report(stage: str, exc: Exception, meta: dict, started: float) -> str:
@@ -119,9 +159,9 @@ def _failure_report(stage: str, exc: Exception, meta: dict, started: float) -> s
     )
 
 
-def _write_and_return(out_path: str, report: str) -> str:
+def _write_and_return(out_path: str, report: str, completed: bool) -> RunOutcome:
     Path(out_path).write_text(report)
-    return report
+    return RunOutcome(report=report, completed=completed)
 
 
 def main(argv=None) -> int:
@@ -152,7 +192,10 @@ def main(argv=None) -> int:
     parser.add_argument(
         "--input-range",
         default="0:20001",
-        help="start:stop for the verification input range (default 0:20001)",
+        help=(
+            "start:stop for the verification input range (default 0:20001; "
+            f"max {MAX_INPUT_RANGE_SIZE} values)"
+        ),
     )
     args = parser.parse_args(argv)
 
@@ -160,16 +203,41 @@ def main(argv=None) -> int:
         start, stop = (int(p) for p in args.input_range.split(":"))
     except ValueError:
         print(f"error: --input-range must be START:STOP, got {args.input_range!r}", file=sys.stderr)
-        return 2
+        return EXIT_USAGE_ERROR
+
+    # Reject an oversized range here too, before touching the APK at all:
+    # a live code trace found --input-range parsed straight from CLI text
+    # with no upper bound, then immediately materialized as a Python list
+    # and joined into one stdin string, in THIS process's memory, before
+    # any sandboxing applies. sandbox_score() also refuses this (returning
+    # a reportable ScoreResult rather than raising, for anyone calling it
+    # directly), but failing fast here avoids wasting a real decompile +
+    # AI-investigation call on a request we're going to refuse anyway.
+    if stop - start > MAX_INPUT_RANGE_SIZE:
+        print(
+            f"error: --input-range covers {stop - start} values, which exceeds "
+            f"the {MAX_INPUT_RANGE_SIZE} limit (materializing this many values "
+            "in memory before any sandboxing applies is a host-memory-exhaustion "
+            "risk). Use a smaller range.",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE_ERROR
 
     try:
-        run(args.apk, args.oracle, args.out, args.provider, range(start, stop))
+        outcome = run(args.apk, args.oracle, args.out, args.provider, range(start, stop))
     except Exception as exc:  # noqa: BLE001 - last-resort CLI boundary
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
     print(f"Report written to {args.out}")
-    return 0
+    if not outcome.completed:
+        print(
+            "note: the pipeline stopped before producing a full result -- see "
+            "the report's \"Pipeline stopped\" section for which stage and why.",
+            file=sys.stderr,
+        )
+        return EXIT_PIPELINE_STOPPED
+    return EXIT_OK
 
 
 if __name__ == "__main__":
