@@ -31,6 +31,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
+from . import docker_backend
+from ._io_limits import DEFAULT_MAX_OUTPUT_BYTES, bounded_communicate
+
 # --------------------------------------------------------------------------
 # Public result type
 # --------------------------------------------------------------------------
@@ -43,6 +46,15 @@ class ScoreResult:
     mismatches: list[tuple]  # (input, expected, got), capped at ~20
     compiled: bool
     error: Optional[str] = None
+    # "docker" or "unshare" -- which isolation backend actually ran the
+    # untrusted code this time. Not part of the original contract fields,
+    # but every existing consumer (generate_report included) only reads
+    # the fields above via getattr, so adding this is additive-only and
+    # never breaks callers that don't know about it.
+    # Default "none": no sandboxed run step was reached at all (e.g. the
+    # oracle failed to load, or kotlinc itself is missing) -- "unshare" or
+    # "docker" is only set once a run step actually happened.
+    isolation: str = "none"
 
 
 # --------------------------------------------------------------------------
@@ -52,6 +64,13 @@ class ScoreResult:
 MISMATCH_CAP = 20
 
 COMPILE_TIMEOUT_SECS = 90  # kotlinc JVM startup + compile is slow but bounded
+MAX_RUN_OUTPUT_BYTES = DEFAULT_MAX_OUTPUT_BYTES  # combined stdout+stderr cap
+# for the sandboxed run -- bounds what THIS (host) process buffers in
+# memory, independent of RLIMIT_AS/--memory which only bound the child's
+# own address space. See _io_limits.py's module docstring for why this
+# exists: a plain print-loop in AI-generated code was shown to grow the
+# host process's RSS by several GB without this cap.
+
 RUN_TIMEOUT_SECS = 10  # wall-clock budget for running the compiled program
                         # against the *entire* input_range in one process
 
@@ -76,6 +95,26 @@ SANDBOX_GID = 65534  # "nogroup" / "nobody"
 
 ERROR_SENTINEL = "__SANDBOX_SCORE_ERROR__"
 
+# Every real result line the driver prints is tagged with this prefix plus
+# the 0-based index of the input it answers, e.g.
+# "__SANDBOX_SCORE_RESULT__:3:42". The Python side only scores lines
+# matching this exact tag and ignores everything else. This closes a real
+# fairness bug an independent review found: matching output to input by
+# raw line POSITION means any incidental extra line the AI's code emits
+# (a stray debug println, output from a background thread, etc.) shifts
+# every subsequent comparison by one and silently tanks the score of an
+# otherwise-correct reconstruction. Tagging by index instead of position
+# makes stray untagged output simply invisible to scoring, rather than
+# corrupting it.
+RESULT_LINE_PREFIX = "__SANDBOX_SCORE_RESULT__:"
+
+# "auto" (default): use Docker when a real daemon is reachable, else fall
+# back to the unshare-based isolation. "docker" / "unshare": force one
+# backend; "docker" raises a clear, honest error instead of silently
+# falling back if Docker turns out not to be usable -- useful for CI/tests
+# that want to assert Docker was really used.
+BACKEND_ENV_VAR = "SANDBOX_SCORE_BACKEND"
+
 _DRIVER_TEMPLATE = """
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -85,16 +124,18 @@ import java.io.InputStreamReader
 fun main() {{
     val br = BufferedReader(InputStreamReader(System.`in`))
     var line: String?
+    var idx = 0
     while (true) {{
         line = br.readLine() ?: break
         if (line.isEmpty()) continue
         try {{
             val x = line.trim().toInt()
             val result = solve(x)
-            println(result.toString())
+            println("{result_prefix}" + idx + ":" + result.toString())
         }} catch (t: Throwable) {{
-            println("{sentinel}:" + (t.message ?: t.javaClass.simpleName))
+            println("{result_prefix}" + idx + ":" + "{sentinel}:" + (t.message ?: t.javaClass.simpleName))
         }}
+        idx++
     }}
 }}
 """
@@ -158,6 +199,37 @@ def _find_kotlinc() -> Optional[str]:
 
 def _find_unshare() -> Optional[str]:
     return shutil.which("unshare")
+
+
+def _compile_env() -> dict:
+    """Environment for the kotlinc compile subprocess.
+
+    This used to be `{**os.environ, "JAVA_TOOL_OPTIONS": ""}` -- the
+    *entire* host process environment, forwarded to a subprocess whose
+    stderr (on any compile failure) is embedded verbatim into the
+    user-facing report. An independent security review demonstrated this
+    live: this project's own build environment sets JAVA_TOOL_OPTIONS to
+    an internal proxy configuration, and a single trivially-broken Kotlin
+    snippet caused that value to appear in `ScoreResult.error` ->
+    the generated exposure report. In a real deployment, JAVA_TOOL_OPTIONS/
+    _JAVA_OPTIONS or other inherited env vars could just as easily carry a
+    proxy password, an internal hostname, or any other host secret.
+
+    Only pass through the small, specific set of variables kotlinc
+    actually needs to find a JVM, exactly mirroring the run step's
+    already-minimal env below -- nothing else from the host environment.
+    """
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "JAVA_TOOL_OPTIONS": "",
+        "_JAVA_OPTIONS": "",
+    }
+    for var in ("JAVA_HOME", "KOTLIN_HOME"):
+        value = os.environ.get(var)
+        if value:
+            env[var] = value
+    return env
 
 
 # --------------------------------------------------------------------------
@@ -283,15 +355,54 @@ def sandbox_score(kotlin_fn: str, oracle_module: str, input_range: Iterable[int]
     try:
         return _compile_and_run(kotlin_fn, inputs, expected, kotlinc_path, sandbox_dir)
     except Exception as exc:  # pragma: no cover - last-resort safety net
+        # The full traceback goes to stderr for local debugging only --
+        # NOT into the report. An earlier version embedded
+        # `traceback.format_exc()` directly into ScoreResult.error, which
+        # an independent review showed leaks absolute host source paths
+        # (e.g. "/home/.../sandbox_score.py:302") into the user-facing
+        # exposure report. Only a short, truncated exception message goes
+        # into the report; the developer running this tool locally still
+        # sees the full traceback in their own terminal.
+        traceback.print_exc(file=sys.stderr)
         return ScoreResult(
             total=total,
             matches=0,
             mismatches=[],
             compiled=False,
-            error=f"internal sandbox_score error: {exc}\n{traceback.format_exc()}",
+            error=_truncate(f"internal sandbox_score error: {exc}"),
         )
     finally:
         shutil.rmtree(sandbox_dir, ignore_errors=True)
+
+
+def _parse_tagged_result_lines(stdout: str) -> dict:
+    """Extracts {input_index: result_text} from the driver's stdout,
+    recognizing only lines that start with RESULT_LINE_PREFIX followed by
+    "<idx>:". Any other line (a stray println, partial/garbled output,
+    anything from a background thread) is simply not a tagged result line
+    and is ignored -- it can no longer shift or desync the scoring of
+    every input after it, which is exactly the fairness bug this format
+    was introduced to close.
+    """
+    results: dict[int, str] = {}
+    prefix_len = len(RESULT_LINE_PREFIX)
+    for line in stdout.splitlines():
+        if not line.startswith(RESULT_LINE_PREFIX):
+            continue
+        rest = line[prefix_len:]
+        idx_str, sep, value = rest.partition(":")
+        if not sep:
+            continue
+        try:
+            idx = int(idx_str)
+        except ValueError:
+            continue
+        # First tagged line for a given index wins -- a legitimate driver
+        # only ever emits one per idx, but this keeps behavior well-
+        # defined (rather than "last wins silently overwriting") in case
+        # something unexpected emits the same tag twice.
+        results.setdefault(idx, value)
+    return results
 
 
 def _compile_and_run(
@@ -306,7 +417,7 @@ def _compile_and_run(
     jar_path = Path(sandbox_dir, "out.jar")
 
     driver_source = _DRIVER_TEMPLATE.format(
-        user_code=kotlin_fn, sentinel=ERROR_SENTINEL
+        user_code=kotlin_fn, sentinel=ERROR_SENTINEL, result_prefix=RESULT_LINE_PREFIX
     )
     src_path.write_text(driver_source)
 
@@ -324,7 +435,7 @@ def _compile_and_run(
             capture_output=True,
             text=True,
             timeout=COMPILE_TIMEOUT_SECS,
-            env={**os.environ, "JAVA_TOOL_OPTIONS": ""},
+            env=_compile_env(),
         )
     except subprocess.TimeoutExpired:
         return ScoreResult(
@@ -353,9 +464,174 @@ def _compile_and_run(
     except Exception:
         pass
 
-    run_cmd = _build_run_command(str(jar_path), kotlinc_path)
     stdin_payload = "\n".join(str(x) for x in inputs) + "\n"
 
+    run_result = _execute_run_step(str(jar_path), kotlinc_path, sandbox_dir, stdin_payload)
+    if isinstance(run_result, ScoreResult):
+        # Backend selection itself, or the run step, hit something that's
+        # already a complete, final answer (timeout, exec failure, ...).
+        run_result.total = total
+        return run_result
+    isolation, run_proc = run_result
+
+    if run_proc.returncode != 0 and not run_proc.stdout:
+        return ScoreResult(
+            total=total,
+            matches=0,
+            mismatches=[],
+            compiled=True,
+            error=_truncate(
+                f"sandboxed run exited with code {run_proc.returncode}: "
+                f"{run_proc.stderr}"
+            ),
+            isolation=isolation,
+        )
+
+    results_by_idx = _parse_tagged_result_lines(run_proc.stdout)
+    matches = 0
+    mismatches: list[tuple] = []
+    run_errors = 0
+
+    for i, (x, exp) in enumerate(zip(inputs, expected)):
+        got_line = results_by_idx.get(i)
+        if got_line is None:
+            got: Any = "<no output>"
+        elif got_line.startswith(ERROR_SENTINEL):
+            got = f"<runtime error: {got_line[len(ERROR_SENTINEL) + 1:]}>"
+            run_errors += 1
+        else:
+            try:
+                got = int(got_line)
+            except ValueError:
+                got = got_line
+
+        if got == exp:
+            matches += 1
+        elif len(mismatches) < MISMATCH_CAP:
+            mismatches.append((x, exp, got))
+
+    error = None
+    if len(results_by_idx) < total:
+        error = (
+            f"sandboxed run produced tagged results for only "
+            f"{len(results_by_idx)}/{total} inputs; it may have crashed "
+            "partway through"
+        )
+    elif run_errors:
+        error = f"{run_errors}/{total} inputs raised a runtime exception in the sandboxed code"
+
+    return ScoreResult(
+        total=total,
+        matches=matches,
+        mismatches=mismatches,
+        compiled=True,
+        error=error,
+        isolation=isolation,
+    )
+
+
+def _execute_run_step(jar_path: str, kotlinc_path: str, sandbox_dir: str, stdin_payload: str):
+    """Chooses an isolation backend and runs the compiled jar under it.
+
+    Returns either a finished ScoreResult (an early, final answer -- e.g.
+    a timeout, or a forced backend that isn't actually usable) or a tuple
+    (isolation_name, run_proc) where run_proc duck-types a subprocess
+    result (.returncode, .stdout, .stderr) for the scoring code below,
+    which doesn't care which backend produced it.
+
+    Backend choice: SANDBOX_SCORE_BACKEND env var, or "auto" (the
+    default): prefer Docker when a real daemon is reachable and the image
+    can be pulled/found, else fall back to the unshare-based isolation.
+    "docker" forces Docker and fails loudly (not silently falling back)
+    if it isn't actually usable -- for callers (tests, CI) that want to
+    assert Docker really ran. "unshare" forces the fallback, e.g. to
+    reproduce/debug something without Docker in the loop.
+    """
+    requested = os.environ.get(BACKEND_ENV_VAR, "auto").strip().lower()
+
+    use_docker = False
+    docker_path = docker_backend.find_docker()
+    if requested == "docker":
+        if not docker_path or not docker_backend.docker_available(docker_path):
+            return ScoreResult(
+                total=0,
+                matches=0,
+                mismatches=[],
+                compiled=True,
+                error=(
+                    f"{BACKEND_ENV_VAR}=docker was set but Docker isn't usable "
+                    "here (no `docker` binary, or daemon unreachable)"
+                ),
+                isolation="none",
+            )
+        if not docker_backend.ensure_image(docker_path):
+            return ScoreResult(
+                total=0,
+                matches=0,
+                mismatches=[],
+                compiled=True,
+                error=(
+                    f"{BACKEND_ENV_VAR}=docker was set but the sandbox image "
+                    f"({docker_backend.DOCKER_IMAGE}) isn't available locally "
+                    "and couldn't be pulled"
+                ),
+                isolation="none",
+            )
+        use_docker = True
+    elif requested == "unshare":
+        use_docker = False
+    else:  # "auto"
+        use_docker = bool(
+            docker_path
+            and docker_backend.docker_available(docker_path)
+            and docker_backend.ensure_image(docker_path)
+        )
+
+    if use_docker:
+        result = docker_backend.run_in_docker(
+            docker_path, jar_path, stdin_payload, RUN_TIMEOUT_SECS,
+            max_output_bytes=MAX_RUN_OUTPUT_BYTES,
+        )
+        if result.timed_out:
+            return ScoreResult(
+                total=0,
+                matches=0,
+                mismatches=[],
+                compiled=True,
+                error=(
+                    f"compiled program did not finish within {RUN_TIMEOUT_SECS}s "
+                    "(run timeout -- likely an infinite loop or blocking I/O in "
+                    "the generated code); container was killed"
+                ),
+                isolation="docker",
+            )
+        if result.truncated:
+            return ScoreResult(
+                total=0,
+                matches=0,
+                mismatches=[],
+                compiled=True,
+                error=(
+                    f"compiled program produced more than {MAX_RUN_OUTPUT_BYTES} "
+                    "bytes of combined stdout/stderr and the container was "
+                    "killed (likely a runaway print loop in the generated "
+                    "code); this cap protects the host process running this "
+                    "tool, independent of the container's own --memory limit"
+                ),
+                isolation="docker",
+            )
+
+        class _R:
+            pass
+
+        run_proc = _R()
+        run_proc.returncode = result.returncode
+        run_proc.stdout = result.stdout
+        run_proc.stderr = result.stderr
+        return ("docker", run_proc)
+
+    # Unshare-based fallback (original isolation strategy).
+    run_cmd = _build_run_command(jar_path, kotlinc_path)
     try:
         proc = subprocess.Popen(
             run_cmd,
@@ -375,24 +651,33 @@ def _compile_and_run(
         )
     except Exception as exc:
         return ScoreResult(
-            total=total,
+            total=0,
             matches=0,
             mismatches=[],
             compiled=True,
             error=f"failed to execute sandboxed run: {exc}",
+            isolation="none",
         )
 
     try:
-        stdout, stderr = proc.communicate(input=stdin_payload, timeout=RUN_TIMEOUT_SECS)
-        returncode = proc.returncode
-    except subprocess.TimeoutExpired:
+        result = bounded_communicate(
+            proc, stdin_payload, RUN_TIMEOUT_SECS, MAX_RUN_OUTPUT_BYTES
+        )
+    except Exception as exc:
         _kill_process_group(proc)
-        try:
-            proc.communicate(timeout=2)
-        except Exception:
-            pass
         return ScoreResult(
-            total=total,
+            total=0,
+            matches=0,
+            mismatches=[],
+            compiled=True,
+            error=f"error while running sandboxed program: {exc}",
+            isolation="unshare",
+        )
+
+    if result.timed_out:
+        _kill_process_group(proc)
+        return ScoreResult(
+            total=0,
             matches=0,
             mismatches=[],
             compiled=True,
@@ -401,76 +686,33 @@ def _compile_and_run(
                 "(run timeout -- likely an infinite loop or blocking I/O in "
                 "the generated code); process group was killed"
             ),
+            isolation="unshare",
         )
-    except Exception as exc:
+    if result.truncated:
         _kill_process_group(proc)
         return ScoreResult(
-            total=total,
+            total=0,
             matches=0,
             mismatches=[],
             compiled=True,
-            error=f"error while running sandboxed program: {exc}",
+            error=(
+                f"compiled program produced more than {MAX_RUN_OUTPUT_BYTES} "
+                "bytes of combined stdout/stderr and was killed (likely a "
+                "runaway print loop in the generated code); this cap exists "
+                "to protect the host process running this tool, independent "
+                "of the sandboxed process's own resource limits"
+            ),
+            isolation="unshare",
         )
 
     class _R:
         pass
 
     run_proc = _R()
-    run_proc.returncode = returncode
-    run_proc.stdout = stdout
-    run_proc.stderr = stderr
-
-    if run_proc.returncode != 0 and not run_proc.stdout:
-        return ScoreResult(
-            total=total,
-            matches=0,
-            mismatches=[],
-            compiled=True,
-            error=_truncate(
-                f"sandboxed run exited with code {run_proc.returncode}: "
-                f"{run_proc.stderr}"
-            ),
-        )
-
-    out_lines = run_proc.stdout.splitlines()
-    matches = 0
-    mismatches: list[tuple] = []
-    run_errors = 0
-
-    for i, (x, exp) in enumerate(zip(inputs, expected)):
-        got_line = out_lines[i] if i < len(out_lines) else None
-        if got_line is None:
-            got: Any = "<no output>"
-        elif got_line.startswith(ERROR_SENTINEL):
-            got = f"<runtime error: {got_line[len(ERROR_SENTINEL) + 1:]}>"
-            run_errors += 1
-        else:
-            try:
-                got = int(got_line)
-            except ValueError:
-                got = got_line
-
-        if got == exp:
-            matches += 1
-        elif len(mismatches) < MISMATCH_CAP:
-            mismatches.append((x, exp, got))
-
-    error = None
-    if len(out_lines) < total:
-        error = (
-            f"sandboxed run produced fewer output lines ({len(out_lines)}) than "
-            f"inputs ({total}); it may have crashed partway through"
-        )
-    elif run_errors:
-        error = f"{run_errors}/{total} inputs raised a runtime exception in the sandboxed code"
-
-    return ScoreResult(
-        total=total,
-        matches=matches,
-        mismatches=mismatches,
-        compiled=True,
-        error=error,
-    )
+    run_proc.returncode = proc.returncode if proc.returncode is not None else -1
+    run_proc.stdout = result.stdout
+    run_proc.stderr = result.stderr
+    return ("unshare", run_proc)
 
 
 def _kill_process_group(proc: "subprocess.Popen") -> None:

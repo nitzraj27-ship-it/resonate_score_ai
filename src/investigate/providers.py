@@ -41,7 +41,15 @@ class ClaudeCodeProvider:
         # the installed binary -- it errors with "unknown option '--cwd'").
         # The correct way to scope it to source_dir is the ordinary
         # subprocess working directory, same as any other CLI tool.
-        cmd = [self.binary, "-p", prompt]
+        #
+        # The "--" here is defense-in-depth, not a fix for a current bug:
+        # today `prompt` is always PROMPT_TEMPLATE/build_prompt()'s fixed
+        # output, never attacker/user-controlled text. An independent
+        # review flagged that without "--", a future caller passing a
+        # prompt starting with "-" could have it misread as a CLI flag
+        # rather than the prompt text. Verified the real `claude` CLI
+        # accepts "-- " after "-p" (the prompt still reaches it normally).
+        cmd = [self.binary, "-p", "--", prompt]
         try:
             proc = subprocess.run(
                 cmd,

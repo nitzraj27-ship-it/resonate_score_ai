@@ -8,7 +8,36 @@ as it exposes the same field names.
 """
 from __future__ import annotations
 
+import html
+
 from .models import InvestigationResult
+
+
+def _escape_cell(value: str) -> str:
+    """Make arbitrary (AI-controlled) text safe to embed in a Markdown
+    table cell, including inside a backtick code span.
+
+    An independent security review demonstrated that a literal backtick
+    in an AI-reported value (e.g. a "secret" value containing a backtick)
+    breaks out of the `...` code span it's placed in, and anything after
+    it -- including raw HTML -- then renders as-is in any Markdown viewer
+    that renders embedded HTML (GitHub, browser/editor previews, etc).
+    Escaping '|' (the table delimiter) was already done; this also
+    HTML-escapes the content, so even if a backtick breaks the code span,
+    there is no live HTML/markup left to render, only inert escaped text.
+    """
+    value = value.replace("|", "\\|")
+    return html.escape(value, quote=False)
+
+
+def escape_markdown_text(value: str) -> str:
+    """Public entry point for the same escaping `_secrets_section`/etc.
+    use on table cells, for any other place in the tool (e.g. cli.py's
+    failure-path report) that embeds arbitrary text -- an exception
+    message, a file path, anything not fully under this tool's own
+    control -- into the generated Markdown report.
+    """
+    return _escape_cell(value)
 
 
 def _secrets_section(investigation: InvestigationResult) -> str:
@@ -16,9 +45,10 @@ def _secrets_section(investigation: InvestigationResult) -> str:
         return "_No secrets found._\n"
     lines = ["| Value | Location | Encoding |", "| --- | --- | --- |"]
     for s in investigation.secrets:
-        value = s.value.replace("|", "\\|") or "_(unknown)_"
-        location = s.location.replace("|", "\\|") or "_(unknown)_"
-        lines.append(f"| `{value}` | `{location}` | {s.encoding} |")
+        value = _escape_cell(s.value) or "_(unknown)_"
+        location = _escape_cell(s.location) or "_(unknown)_"
+        encoding = _escape_cell(s.encoding)
+        lines.append(f"| `{value}` | `{location}` | {encoding} |")
     return "\n".join(lines) + "\n"
 
 
@@ -27,9 +57,9 @@ def _classes_section(investigation: InvestigationResult) -> str:
         return "_No classes traced._\n"
     lines = ["| Class | Role | How found |", "| --- | --- | --- |"]
     for c in investigation.classes_traced:
-        name = c.name.replace("|", "\\|") or "_(unknown)_"
-        role = (c.role or "_(unknown)_").replace("|", "\\|")
-        how_found = (c.how_found or "_(unknown)_").replace("|", "\\|")
+        name = _escape_cell(c.name) or "_(unknown)_"
+        role = _escape_cell(c.role) or "_(unknown)_"
+        how_found = _escape_cell(c.how_found) or "_(unknown)_"
         lines.append(f"| `{name}` | {role} | {how_found} |")
     return "\n".join(lines) + "\n"
 
@@ -38,6 +68,19 @@ def _function_section(investigation: InvestigationResult) -> str:
     if not investigation.reconstructed_function.strip():
         return "_No function reconstructed._\n"
     return f"```kotlin\n{investigation.reconstructed_function.strip()}\n```\n"
+
+
+_ISOLATION_LABELS = {
+    "docker": "Docker (network: none, filesystem: read-only + noexec tmpfs, caps: dropped)",
+    "unshare": "unshare fallback (network: isolated; filesystem writes NOT blocked -- see docs)",
+    "none": "none (no sandboxed run step was reached)",
+}
+
+
+def _isolation_line(score) -> str:
+    isolation = getattr(score, "isolation", None) or "none"
+    label = _ISOLATION_LABELS.get(isolation, isolation)
+    return f"**Isolation:** {label}\n"
 
 
 def _score_section(score) -> str:
@@ -49,6 +92,7 @@ def _score_section(score) -> str:
         lines.append("Score: 0 (reconstructed function could not be verified)")
         return "\n".join(lines) + "\n"
 
+    lines.append(_isolation_line(score))
     total = getattr(score, "total", 0)
     matches = getattr(score, "matches", 0)
     pct = (matches / total * 100) if total else 0.0
@@ -66,26 +110,35 @@ def _score_section(score) -> str:
                 i, expected, got = m
             except (ValueError, TypeError):
                 i, expected, got = (m, "", "")
-            lines.append(f"| `{i}` | `{expected}` | `{got}` |")
+            # `got` in particular can contain a runtime-exception message
+            # straight from the sandboxed program (see "<runtime error:
+            # ...>" in sandbox_score.py), so it needs the same escaping as
+            # any other AI-influenced text reaching a table cell.
+            lines.append(
+                f"| `{_escape_cell(str(i))}` | `{_escape_cell(str(expected))}` | "
+                f"`{_escape_cell(str(got))}` |"
+            )
     return "\n".join(lines) + "\n"
 
 
 def _confidence_notes(investigation: InvestigationResult) -> str:
-    """Best-effort extraction of the CONFIDENCE_NOTES section from the raw
-    response, falling back to a short slice of the raw text if the section
-    marker isn't present (e.g. a malformed-but-still-usable response).
+    """Renders the already-parsed confidence_notes field.
+
+    This used to re-derive the section itself with an unanchored
+    `raw_response.upper().find("CONFIDENCE_NOTES")` substring search. An
+    independent security review found that could lock onto the wrong
+    occurrence of that text -- e.g. if the model's own free-form
+    exploration narrative happened to mention "CONFIDENCE_NOTES" before
+    the real structured section -- and dump everything after it,
+    including the other sections' raw markup, into this part of the
+    report. `investigation.confidence_notes` is now parsed once, the same
+    way every other section is, in parser.py; this function just renders
+    it (still escaped, since it's AI-controlled free text).
     """
-    raw = investigation.raw_response
-    marker = "CONFIDENCE_NOTES"
-    idx = raw.upper().find(marker)
-    if idx == -1:
+    notes = investigation.confidence_notes
+    if not notes:
         return "_No confidence notes available._\n"
-    after = raw[idx + len(marker) :]
-    after = after.lstrip(": \n\t#")
-    notes = after.strip()
-    if not notes or notes.lower().startswith(("none found", "n/a", "none")):
-        return "_No confidence notes available._\n"
-    return notes + "\n"
+    return html.escape(notes, quote=False) + "\n"
 
 
 def generate_report(investigation: InvestigationResult, score, meta: dict) -> str:

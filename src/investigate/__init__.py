@@ -18,7 +18,7 @@ from .providers import (
     ProviderError,
     make_provider,
 )
-from .report import generate_report
+from .report import escape_markdown_text, generate_report
 
 __all__ = [
     "investigate",
@@ -39,4 +39,5 @@ __all__ = [
     "ProviderError",
     "make_provider",
     "generate_report",
+    "escape_markdown_text",
 ]
