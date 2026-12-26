@@ -881,3 +881,52 @@ review or any test run in this sandbox; it only surfaced because the user
 tested on real Windows hardware, which is exactly why that test was worth
 doing rather than treating the Linux-only verification above as
 sufficient on its own.
+
+### 23. A non-zero jadx exit was treated as total failure -- even when jadx mostly succeeded
+
+**Found by:** the user's own real signed APK, immediately after fixes
+#20-22. jadx decompiled the APK, logged progress through 1324 classes,
+then: `ERROR - finished with errors, count: 72`, exit code 3. The
+previous code treated ANY non-zero exit from `_run_jadx` as an
+unconditional `DecompileError`, aborting the whole pipeline.
+
+jadx's own troubleshooting docs are explicit that this is expected,
+common behavior, not a sign of total failure: "Jadx can't decompile 100%
+of code, so error can occur... In most cases, this means jadx can't
+restore code structure" for specific classes, while still producing real,
+usable output for the rest. 1252 of 1324 classes (94.5%) had decompiled
+successfully here -- more than enough application source for the
+investigate/sandbox_score stages to do their jobs. Hard-failing the whole
+pipeline on any per-class error would make this tool unusable against
+exactly the real-world, often-obfuscated apps it exists to analyze --
+this is not a hypothetical, it blocked the very first real APK tested
+against it.
+
+**Fixed:** `_run_jadx` no longer raises on a non-zero exit code by
+itself. It prints a warning to stderr instead (jadx's stdout/stderr
+still included, through the same already-scrubbed `_jadx_env()`, so no
+secret-leak regression), and lets `decompile_and_filter`'s own existing
+downstream check -- did any `.java`/`.kt` application source files
+actually get produced, after noise filtering -- decide pass/fail. That
+check is a strictly better, version-independent signal than guessing at
+jadx's undocumented exit-code table: a genuinely corrupt/unsupported
+input still correctly raises `DecompileError` (via "no sources
+directory" or "no .java/.kt application source files"), while a run that
+produced real output despite some per-class errors now succeeds, with
+the error count surfaced as a warning rather than swallowed.
+
+**Verification:** `test_decompile_and_filter_raises_on_jadx_failure`
+updated (a stub producing zero output still raises, now via the "no
+sources directory" message rather than jadx's exit code). New test
+`test_decompile_and_filter_succeeds_despite_nonzero_jadx_exit_when_usable`
+reproduces the exact real-world shape (exit 3, "finished with errors,
+count: 72", but real sources on disk) and confirms the run now succeeds
+while still printing the warning. The existing env-leak integration test
+(`test_real_jadx_does_not_leak_env_secrets_on_a_genuine_nonzero_exit`)
+was updated to check both the raised message AND the stderr warning for
+the leak, since jadx's output now flows through a different path for a
+partial (not total) failure. Full suite: **118/118 passing** (up from
+117/117). Like finding #22, this was never caught by the 4-agent review
+or anything run in this sandbox -- it took a real signed APK, which is
+exactly the point of the user doing this test themselves rather than
+relying on synthetic fixtures alone.

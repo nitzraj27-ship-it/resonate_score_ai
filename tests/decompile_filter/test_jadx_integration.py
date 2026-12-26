@@ -165,18 +165,29 @@ def test_real_jadx_raises_decompile_error_on_corrupt_input(tmp_path):
 
 
 def test_real_jadx_does_not_leak_env_secrets_on_a_genuine_nonzero_exit(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, capsys
 ):
     # Regression test for the jadx env-leak fix (_jadx_env in core.py),
     # using a harder technique than a simple garbage-content "apk": a
     # plain non-zip file makes jadx log a soft WARN and exit 0 (no
-    # sources produced, but not the result.returncode != 0 embedding path
-    # at all) -- confirmed by hand while first verifying this fix, and
+    # sources produced, but not the result.returncode != 0 warning path at
+    # all) -- confirmed by hand while first verifying this fix, and
     # independently confirmed again by a later review, which found this
     # specific technique (truncating an otherwise-valid zip so its
     # central directory is corrupt) reliably forces a genuine non-zero
-    # exit, which is the actual path that embeds jadx's stdout/stderr
-    # into DecompileError's message.
+    # exit, which is the actual path that surfaces jadx's stdout/stderr.
+    #
+    # A later fix (found against a real signed APK: jadx exits non-zero
+    # for ordinary per-class decompile errors, not just total failures --
+    # see decompile_and_filter's own docstring/comments) changed where
+    # that output goes: a non-zero jadx exit is no longer raised as
+    # DecompileError by itself, only printed as a stderr warning, with the
+    # caller's own "did any usable output actually get produced" check
+    # left as the real pass/fail gate. For THIS input (a genuinely corrupt
+    # zip), that downstream check still correctly raises DecompileError,
+    # since jadx produces no usable sources from it either way -- so this
+    # test now checks both places jadx's output could leak through: the
+    # raised message AND the stderr warning.
     good_zip = tmp_path / "good.zip"
     with zipfile.ZipFile(good_zip, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(
@@ -201,11 +212,18 @@ def test_real_jadx_does_not_leak_env_secrets_on_a_genuine_nonzero_exit(
         decompile_and_filter(str(truncated), str(tmp_path / "out4"))
 
     message = str(exc_info.value)
-    # Confirms this test actually exercised the returncode != 0 embedding
-    # path (the thing that makes the leak possible in the first place),
-    # not some earlier, unrelated failure.
-    assert "jadx failed with exit code" in message
+    captured = capsys.readouterr()
+
+    # Confirms this test actually exercised the "jadx produced nothing
+    # usable" downstream path (the thing that makes a leak possible in the
+    # first place here), not some earlier, unrelated failure such as a bad
+    # apk_path.
+    assert "sources" in message
     assert fake_secret not in message, (
         "JAVA_TOOL_OPTIONS's value must never reach a DecompileError "
         "message, even on a genuine jadx parse failure"
+    )
+    assert fake_secret not in captured.err, (
+        "JAVA_TOOL_OPTIONS's value must never reach the stderr warning "
+        "jadx's own non-zero-exit output is now surfaced through, either"
     )

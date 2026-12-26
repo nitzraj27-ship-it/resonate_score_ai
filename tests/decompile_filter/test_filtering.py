@@ -169,6 +169,26 @@ def _make_stub_jadx(tmp_path: Path, behavior: str) -> Path:
             "    f.write('// noise')\n"
             "sys.exit(0)\n"
         )
+    elif behavior == "partial_errors_but_usable":
+        # Mimics what a real-world signed APK actually did against real
+        # jadx: exits non-zero ("finished with errors, count: N") while
+        # still writing real, usable application source files for most
+        # classes. jadx's own docs are explicit that it can't decompile
+        # 100% of real code -- this is a common, expected outcome, not a
+        # total failure.
+        out_dir_index = 3
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys, os\n"
+            f"out_dir = sys.argv[{out_dir_index}]\n"
+            "sources = os.path.join(out_dir, 'sources')\n"
+            "os.makedirs(os.path.join(sources, 'com', 'example', 'app'), exist_ok=True)\n"
+            "with open(os.path.join(sources, 'com', 'example', 'app', 'Main.java'), 'w') as f:\n"
+            "    f.write('// app code, most classes decompiled fine')\n"
+            "sys.stdout.write('INFO - progress: 1252 of 1324 (94%)\\n')\n"
+            "sys.stderr.write('ERROR - finished with errors, count: 72\\n')\n"
+            "sys.exit(3)\n"
+        )
     else:
         raise ValueError(behavior)
 
@@ -177,16 +197,52 @@ def _make_stub_jadx(tmp_path: Path, behavior: str) -> Path:
 
 
 def test_decompile_and_filter_raises_on_jadx_failure(tmp_path):
+    # A non-zero jadx exit is no longer fatal by itself (see the
+    # partial-errors-but-usable test below) -- this "fail" stub produces
+    # NO sources directory at all, so this still raises, just via the
+    # downstream "no sources directory" check rather than jadx's exit
+    # code directly.
     stub = _make_stub_jadx(tmp_path, "fail")
     apk = tmp_path / "input.apk"
     apk.write_bytes(b"not a real apk, just needs to exist")
 
-    with pytest.raises(DecompileError, match="jadx failed"):
+    with pytest.raises(DecompileError, match="no sources directory"):
         decompile_and_filter(
             str(apk),
             str(tmp_path / "out"),
             jadx_executable=str(stub),
         )
+
+
+def test_decompile_and_filter_succeeds_despite_nonzero_jadx_exit_when_usable(
+    tmp_path, capsys
+):
+    # The actual fix this round: found live against a real signed APK,
+    # where jadx exited non-zero ("finished with errors, count: 72") after
+    # successfully decompiling 1252 of 1324 classes (94.5%) -- jadx's own
+    # docs say it can't decompile 100% of real code, so this outcome is
+    # expected and common, not a sign the run as a whole failed. The
+    # previous version of this check hard-failed the whole pipeline here,
+    # making this tool unusable against exactly the real-world, often
+    # obfuscated apps it exists to analyze.
+    stub = _make_stub_jadx(tmp_path, "partial_errors_but_usable")
+    apk = tmp_path / "input.apk"
+    apk.write_bytes(b"placeholder")
+
+    sources_dir = decompile_and_filter(
+        str(apk),
+        str(tmp_path / "out"),
+        jadx_executable=str(stub),
+    )
+
+    assert Path(sources_dir, "com", "example", "app", "Main.java").is_file()
+
+    # Not a silent pass-through: the non-zero exit is still surfaced as a
+    # warning, so the user can see that some classes didn't decompile
+    # cleanly, even though the run as a whole succeeded.
+    captured = capsys.readouterr()
+    assert "warning: jadx exited with code 3" in captured.err
+    assert "finished with errors, count: 72" in captured.err
 
 
 def test_decompile_and_filter_raises_when_no_sources_dir_produced(tmp_path):

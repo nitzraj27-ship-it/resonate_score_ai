@@ -325,7 +325,11 @@ def _run_jadx(
 ) -> None:
     """Invoke `jadx --no-replace-consts -d out_dir apk_path`.
 
-    Raises DecompileError if jadx is missing, times out, or exits non-zero.
+    Raises DecompileError if jadx is missing or times out. A non-zero exit
+    code alone is deliberately NOT treated as fatal here -- see the
+    comment at that check below for why -- the caller's own downstream
+    check (did any .java/.kt files actually get produced?) is the real
+    gate for whether this run was usable.
     """
     # Resolve to absolute paths before building argv. An independent
     # security review found that a file named exactly "--no-res" (a real
@@ -370,12 +374,41 @@ def _run_jadx(
         ) from exc
 
     if result.returncode != 0:
+        # Found live, against a real-world signed APK: jadx exits non-zero
+        # ("finished with errors, count: N") whenever it hits per-class
+        # decompilation errors -- its own docs are explicit that it "can't
+        # decompile 100% of code" and this is an expected, common outcome
+        # on real apps, not a sign that the run as a whole failed (see
+        # https://github.com/skylot/jadx/wiki/Troubleshooting-Q&A). The
+        # previous version of this check treated ANY non-zero exit as
+        # fatal, which hard-failed this tool against a real APK that jadx
+        # had actually decompiled 1252 of 1324 classes from (94.5%) --
+        # unusable for exactly the real-world, non-trivial, often
+        # obfuscated apps this tool exists to analyze.
+        #
+        # Rather than guess at jadx's exact exit-code table (undocumented,
+        # and not worth coupling to across jadx versions), this is
+        # deliberately NOT raised as fatal here at all: the caller's own
+        # downstream check -- did decompile_and_filter's sources_dir
+        # actually end up with any .java/.kt application files in it? --
+        # is the real, version-independent gate for "did this run produce
+        # anything usable," and still correctly raises DecompileError for
+        # a genuine total failure (corrupt input, unsupported format, a
+        # timeout-adjacent partial run that wrote nothing). This is only a
+        # warning, not a silent pass-through: surfaced to stderr so the
+        # user can see (and investigate, per jadx's own troubleshooting
+        # guide) that some classes didn't decompile cleanly.
         stdout = (result.stdout or "")[:_MAX_ERROR_OUTPUT_CHARS]
         stderr = (result.stderr or "")[:_MAX_ERROR_OUTPUT_CHARS]
-        raise DecompileError(
-            "jadx failed with exit code "
-            f"{result.returncode} on {apk_path!r}.\n"
-            f"--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}"
+        print(
+            f"warning: jadx exited with code {result.returncode} on "
+            f"{apk_path!r}. jadx reports this whenever it can't fully "
+            "decompile every class in a real-world APK -- continuing, "
+            "since this tool's own check for whether any usable "
+            "application source files were actually produced is what "
+            "decides whether this run succeeded, not jadx's exit code.\n"
+            f"--- jadx stdout ---\n{stdout}\n--- jadx stderr ---\n{stderr}",
+            file=sys.stderr,
         )
 
 
