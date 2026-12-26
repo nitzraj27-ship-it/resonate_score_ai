@@ -1,3 +1,5 @@
+import re
+
 import pytest
 
 from investigate.models import InvestigationError
@@ -60,6 +62,17 @@ def test_partial_response_fills_in_what_it_can():
 def test_malformed_response_raises_investigation_error():
     raw = load_fixture("malformed.txt")
     with pytest.raises(InvestigationError):
+        parse_investigation_response(raw)
+
+
+def test_malformed_response_error_includes_a_snippet_of_what_was_received():
+    # Found live: this error previously gave zero insight into what the
+    # provider actually returned, making a real parse failure
+    # undebuggable. The raw response isn't a host secret (it's the AI's
+    # own exploration of the user's already-own decompiled source), so
+    # it's safe, and useful, to echo back.
+    raw = "This is a conversational reply with no section headers in it at all."
+    with pytest.raises(InvestigationError, match=re.escape(raw)):
         parse_investigation_response(raw)
 
 

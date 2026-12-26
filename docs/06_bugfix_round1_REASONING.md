@@ -1022,3 +1022,49 @@ Node's own home-directory resolution), the fix is the same shape every
 time: add the specific variable to the relevant allowlist with a comment
 naming the live error that justified it, never widen to "pass everything
 through" as a shortcut.
+
+## Finding #26: parser failure gave no insight into what the provider actually returned
+
+After finding #25, the `claude-code` provider ran end-to-end for the
+first time in this whole test -- 25.4s of real work, no subprocess error,
+no env-var crash. This was also the **first time anyone had run the real
+prompt against a real `claude-code` call exploring a real decompiled
+app** -- every earlier pass through `investigate()`, in this sandbox and
+in the 4-agent review, used `MockProvider` with a hand-written, perfectly
+-formatted canned response. Whether a real agent reliably follows the
+`PROMPT_TEMPLATE`'s exact section-header format when given messy,
+real-world decompiled source had never actually been exercised until
+this run.
+
+The pipeline then stopped at parsing with: `Could not find any expected
+section headers (SECRETS, RECONSTRUCTED_FUNCTION, CLASSES_TRACED,
+CONFIDENCE_NOTES) in provider response; response may be malformed or the
+provider may have failed.` That message is honest about *what* happened
+but gives zero insight into *why* -- the raw text the provider actually
+returned was discarded the moment `parse_investigation_response` raised,
+never reaching the report, a log, or anywhere else inspectable. A parse
+failure on the very first real response was, as shipped, a dead end to
+debug.
+
+**Not yet known:** whether the real cause is the model not following the
+section-header format closely enough, the `--restricted`/tool-limited
+mode changing how `claude -p` shapes its final answer, or something else
+entirely. This finding does not claim to have found or fixed that root
+cause -- only the fact that it was undiagnosable is fixed.
+
+**Fixed:** `parse_investigation_response` now includes up to 4000 chars
+of the raw response (matching the truncation convention already used for
+jadx's stdout/stderr in `decompile_filter/core.py`'s
+`_MAX_ERROR_OUTPUT_CHARS`) in the `InvestigationError` it raises when no
+section headers are found at all. This is not a new leak: the text is
+the AI's own exploration of the user's already-own decompiled source, not
+a host secret, and surfacing it is exactly the kind of transparency this
+tool's "honest exposure report" principle calls for elsewhere.
+
+**Verification:** new test
+`test_malformed_response_error_includes_a_snippet_of_what_was_received`
+confirms the raw text appears in the raised message. Full suite:
+**121/121 passing** (up from 120/120). Next step is for the user to
+re-run and paste back whatever this snippet now shows, so the real root
+cause (prompt, mode, or something else) can be diagnosed from actual
+data instead of guessed.

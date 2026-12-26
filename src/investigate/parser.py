@@ -32,6 +32,12 @@ _HEADER_RE = re.compile(
 
 _NONE_FOUND_RE = re.compile(r"^\s*(none found|n/a|none|nothing found)\.?\s*$", re.IGNORECASE)
 
+# How much of a response that failed to parse to echo back in the raised
+# error, so a "no headers found" failure is actually debuggable instead of
+# a dead end. Matches the convention already used for jadx's stdout/stderr
+# in decompile_filter/core.py's _MAX_ERROR_OUTPUT_CHARS.
+_MAX_UNPARSEABLE_RESPONSE_CHARS = 4000
+
 # Greedy (.*), not lazy (.*?): matches to the LAST closing fence in the
 # section, not the first. An independent security review found the
 # original lazy version silently truncated the reconstructed function the
@@ -230,10 +236,19 @@ def parse_investigation_response(raw_response: str) -> InvestigationResult:
 
     sections = _split_sections(raw_response)
     if not sections:
+        # Found live: this error previously gave zero insight into what
+        # was actually received, making a real parse failure a dead end to
+        # debug -- the raw response went nowhere once this raised. Not a
+        # new leak: this is the AI's own exploration of the user's already
+        # -own decompiled source, not a host secret, and surfacing it is
+        # exactly the kind of transparency this tool's "honest exposure
+        # report" principle calls for.
+        snippet = raw_response[:_MAX_UNPARSEABLE_RESPONSE_CHARS]
         raise InvestigationError(
             "Could not find any expected section headers "
             f"({', '.join(_SECTION_NAMES)}) in provider response; "
-            "response may be malformed or the provider may have failed."
+            "response may be malformed or the provider may have failed.\n"
+            f"--- first {len(snippet)} chars of the raw response ---\n{snippet}"
         )
 
     secrets_text = _merge_list_section(sections.get("SECRETS", []))
