@@ -19,8 +19,8 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import inspect
+import itertools
 import os
-import resource
 import shutil
 import subprocess
 import sys
@@ -30,6 +30,25 @@ import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
+
+try:
+    import resource
+except ImportError:
+    # Windows has no `resource` module. A live test on a real Windows
+    # machine hit this as a hard ImportError at `import sandbox_score` time
+    # -- before this module's code could run at all. The run-step isolation
+    # this module builds (_drop_privileges_and_limit_resources, the
+    # unshare-based network namespace, the sandbox-user privilege drop) is
+    # all POSIX-specific by construction and was built/tested only against
+    # this sandbox's Linux environment; there's no equivalent wired up for
+    # Windows yet. `resource = None` lets the rest of this module import
+    # cleanly; the one call site that wires up
+    # _drop_privileges_and_limit_resources as a real preexec_fn checks for
+    # this and passes None instead on a platform without it, which is the
+    # one value subprocess accepts for preexec_fn everywhere (only a real
+    # callable raises on Windows) -- see that call site for what this means
+    # for isolation strength on this platform.
+    resource = None
 
 from . import docker_backend
 from ._io_limits import DEFAULT_MAX_OUTPUT_BYTES, bounded_communicate
@@ -73,6 +92,20 @@ MAX_RUN_OUTPUT_BYTES = DEFAULT_MAX_OUTPUT_BYTES  # combined stdout+stderr cap
 
 RUN_TIMEOUT_SECS = 10  # wall-clock budget for running the compiled program
                         # against the *entire* input_range in one process
+
+# Hard ceiling on len(input_range). An independent review found that
+# --input-range is parsed straight from CLI text (two int()s, no upper
+# bound) and immediately materialized as `list(input_range)` then joined
+# into one stdin string -- all in THIS (host) process's memory, before any
+# sandbox boundary is even reached. A range like 0:5_000_000_000 would
+# attempt to build a many-GB string purely from one CLI flag. 2,000,000 is
+# ~100x the default (20,001) -- generous for real use, far short of a
+# host-memory-exhaustion size. cli.py also rejects an oversized range
+# early (before decompiling/investigating anything), but the check is
+# repeated here, returning a normal ScoreResult rather than raising, so
+# this function's documented "never raises" contract holds for anyone
+# calling it directly instead of through the CLI.
+MAX_INPUT_RANGE_SIZE = 2_000_000
 
 RLIMIT_CPU_SECS = 10          # CPU seconds for the run
 RLIMIT_AS_BYTES = 3 * 1024 * 1024 * 1024  # 3GB address space -- the JVM
@@ -218,6 +251,14 @@ def _compile_env() -> dict:
     Only pass through the small, specific set of variables kotlinc
     actually needs to find a JVM, exactly mirroring the run step's
     already-minimal env below -- nothing else from the host environment.
+
+    TEMP/TMP: found missing by a live Windows run against the sibling
+    jadx subprocess (same minimal-env pattern, same gap) -- the JVM's temp
+    directory setup needs TEMP/TMP on Windows, where there's no fixed
+    fallback path the way /tmp is on Linux/Mac; without them, kotlinc's
+    own JVM startup can fail the same way jadx's did. Not secrets (unlike
+    JAVA_TOOL_OPTIONS), just directory-path hints -- passing them through
+    where set is safe and fixes this on every platform.
     """
     env = {
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -225,7 +266,7 @@ def _compile_env() -> dict:
         "JAVA_TOOL_OPTIONS": "",
         "_JAVA_OPTIONS": "",
     }
-    for var in ("JAVA_HOME", "KOTLIN_HOME"):
+    for var in ("JAVA_HOME", "KOTLIN_HOME", "TEMP", "TMP"):
         value = os.environ.get(var)
         if value:
             env[var] = value
@@ -313,7 +354,49 @@ def _build_run_command(jar_or_class_dir: str, kotlinc_path: str) -> list[str]:
 
 
 def sandbox_score(kotlin_fn: str, oracle_module: str, input_range: Iterable[int]) -> ScoreResult:
-    inputs = list(input_range)
+    # Probe at most MAX_INPUT_RANGE_SIZE + 1 values via islice -- enough to
+    # tell whether the range is oversized without ever materializing more
+    # than that, regardless of how input_range is implemented.
+    #
+    # The previous version did `inputs = list(input_range)` unconditionally
+    # *before* checking the size, which a live review caught as two real
+    # problems: (1) for a direct caller passing something other than a
+    # plain range (e.g. a generator that's cheap per-item but doesn't stop
+    # on its own), the full materialization cost -- the exact cost this
+    # check exists to avoid -- was already paid before the refusal fired;
+    # (2) if that iterable ever raised partway through being consumed, the
+    # exception propagated completely unhandled out of this function,
+    # violating its own documented "never raises" contract. Both are fixed
+    # by bounding the probe itself and wrapping it in a try/except.
+    try:
+        inputs = list(itertools.islice(input_range, MAX_INPUT_RANGE_SIZE + 1))
+    except Exception as exc:
+        return ScoreResult(
+            total=0,
+            matches=0,
+            mismatches=[],
+            compiled=False,
+            error=f"input_range raised while being consumed: {exc}",
+        )
+
+    if len(inputs) > MAX_INPUT_RANGE_SIZE:
+        # We deliberately don't know (and don't want to pay to find out)
+        # the *exact* count past this point -- total=0 here, not a
+        # misleadingly-precise number, since report.py's compiled=False
+        # branch never reads total anyway (it only renders `error`).
+        return ScoreResult(
+            total=0,
+            matches=0,
+            mismatches=[],
+            compiled=False,
+            error=(
+                f"input_range has more than {MAX_INPUT_RANGE_SIZE} values, which "
+                "exceeds the limit. Refusing to materialize this many values in "
+                "memory before any sandboxing applies -- use a smaller range, or "
+                "run multiple smaller ranges."
+            ),
+        )
+
     total = len(inputs)
 
     # 1. Load the oracle. If this fails, it's our own setup that's broken,
@@ -445,6 +528,25 @@ def _compile_and_run(
             compiled=False,
             error=f"kotlinc did not finish within {COMPILE_TIMEOUT_SECS}s (compile timeout)",
         )
+    except OSError as exc:
+        # A live review found that only TimeoutExpired was caught here --
+        # kotlinc_path being non-executable/missing at exec time (e.g. a
+        # misconfigured KOTLINC_PATH) raises PermissionError/FileNotFoundError
+        # instead, whose own str() embeds the full host path. The already-
+        # fixed last-resort handler only strips the *traceback*, not an
+        # exception's own message text, so this fell through to there and
+        # still leaked. Report the error type and just the executable's
+        # basename -- never the raw exception text.
+        return ScoreResult(
+            total=total,
+            matches=0,
+            mismatches=[],
+            compiled=False,
+            error=(
+                f"failed to execute kotlinc ({type(exc).__name__}): check that "
+                f"{Path(kotlinc_path).name!r} is a valid, executable kotlinc binary"
+            ),
+        )
 
     if compile_proc.returncode != 0:
         return ScoreResult(
@@ -466,7 +568,7 @@ def _compile_and_run(
 
     stdin_payload = "\n".join(str(x) for x in inputs) + "\n"
 
-    run_result = _execute_run_step(str(jar_path), kotlinc_path, sandbox_dir, stdin_payload)
+    run_result = _execute_run_step(str(jar_path), kotlinc_path, sandbox_dir, stdin_payload, total)
     if isinstance(run_result, ScoreResult):
         # Backend selection itself, or the run step, hit something that's
         # already a complete, final answer (timeout, exec failure, ...).
@@ -530,7 +632,38 @@ def _compile_and_run(
     )
 
 
-def _execute_run_step(jar_path: str, kotlinc_path: str, sandbox_dir: str, stdin_payload: str):
+def _output_cap_hint(total: int) -> str:
+    """Honest caveat appended to an output-cap-truncation error message.
+
+    A live review found the old wording ("likely a runaway print loop in
+    the generated code") is simply FALSE for a large, legitimate
+    input_range: an exact-match reconstruction of oracle_example.py's own
+    function, run against 250,000 inputs -- 12.5% of MAX_INPUT_RANGE_SIZE,
+    not an edge case -- hits MAX_RUN_OUTPUT_BYTES purely from normal,
+    correct output volume and was reported as "0/250000 matches...
+    runaway print loop", actively misattributing a range-size problem to
+    code quality. This doesn't change either cap's value (that's a
+    separate tuning question), just stops the message from asserting a
+    cause it can't actually distinguish from "the range was just large."
+    """
+    if total > 10_000:
+        return (
+            f"note: {total} inputs were requested this run -- a correct "
+            "reconstruction's legitimate output naturally grows with "
+            "input_range, so this may simply mean the range was too large "
+            "for this cap, not a runaway loop in the generated code; try a "
+            "smaller --input-range first to tell the two apart."
+        )
+    return (
+        "with only a modest input_range requested, this is more likely a "
+        "genuine runaway print loop in the generated code than an output-cap "
+        "sizing issue."
+    )
+
+
+def _execute_run_step(
+    jar_path: str, kotlinc_path: str, sandbox_dir: str, stdin_payload: str, total: int = 0
+):
     """Chooses an isolation backend and runs the compiled jar under it.
 
     Returns either a finished ScoreResult (an early, final answer -- e.g.
@@ -614,9 +747,9 @@ def _execute_run_step(jar_path: str, kotlinc_path: str, sandbox_dir: str, stdin_
                 error=(
                     f"compiled program produced more than {MAX_RUN_OUTPUT_BYTES} "
                     "bytes of combined stdout/stderr and the container was "
-                    "killed (likely a runaway print loop in the generated "
-                    "code); this cap protects the host process running this "
-                    "tool, independent of the container's own --memory limit"
+                    "killed; this cap protects the host process running this "
+                    "tool, independent of the container's own --memory limit. "
+                    f"{_output_cap_hint(total)}"
                 ),
                 isolation="docker",
             )
@@ -640,11 +773,43 @@ def _execute_run_step(jar_path: str, kotlinc_path: str, sandbox_dir: str, stdin_
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            preexec_fn=_drop_privileges_and_limit_resources,
+            # None on a platform with no `resource` module (Windows): a
+            # *real* preexec_fn callable raises outright there
+            # ("preexec_fn is not supported on Windows platforms") before
+            # _drop_privileges_and_limit_resources's body -- all of it
+            # POSIX-only (resource.setrlimit, os.geteuid/setuid/setgid) --
+            # would ever run. This means Windows currently gets NO OS-level
+            # isolation on this run step at all (no rlimits, no privilege
+            # drop, and -- since _find_unshare() also returns None there --
+            # no network-namespace isolation either): this step runs
+            # AI-generated code as a bare subprocess on the host. That's a
+            # real, meaningful gap versus Linux/Mac, not a cosmetic one;
+            # flagged to the user rather than silently accepted.
+            preexec_fn=(
+                _drop_privileges_and_limit_resources if resource is not None else None
+            ),
             start_new_session=True,  # own process group, for group-kill on timeout
+            # PATH: was a hardcoded "/usr/bin:/bin" -- meaningless on
+            # Windows (wrong separator, wrong directories entirely; the
+            # launched `kotlin` launcher couldn't find `java` on it at
+            # all there). Pass the real PATH through instead, same as
+            # _compile_env()/_jadx_env() already do -- it's not a secret.
+            #
+            # TEMP/TMP: found missing by a live Windows run against the
+            # sibling jadx/kotlinc subprocesses (same gap, hit there
+            # first) -- without them, a JVM's temp-directory setup can
+            # fail outright on Windows (no fixed OS fallback the way
+            # /tmp is on Linux/Mac). Unlike those two helpers, this is
+            # the step that runs untrusted AI-generated code, and HOME is
+            # already deliberately redirected to sandbox_dir rather than
+            # the real one -- so TEMP/TMP are redirected there too,
+            # consistently, rather than handing this step the real host
+            # temp directory to write into.
             env={
-                "PATH": "/usr/bin:/bin",
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                 "HOME": sandbox_dir,
+                "TEMP": sandbox_dir,
+                "TMP": sandbox_dir,
                 "JAVA_TOOL_OPTIONS": "",
                 "_JAVA_OPTIONS": "",
             },
@@ -697,10 +862,10 @@ def _execute_run_step(jar_path: str, kotlinc_path: str, sandbox_dir: str, stdin_
             compiled=True,
             error=(
                 f"compiled program produced more than {MAX_RUN_OUTPUT_BYTES} "
-                "bytes of combined stdout/stderr and was killed (likely a "
-                "runaway print loop in the generated code); this cap exists "
-                "to protect the host process running this tool, independent "
-                "of the sandboxed process's own resource limits"
+                "bytes of combined stdout/stderr and was killed; this cap "
+                "exists to protect the host process running this tool, "
+                "independent of the sandboxed process's own resource limits. "
+                f"{_output_cap_hint(total)}"
             ),
             isolation="unshare",
         )

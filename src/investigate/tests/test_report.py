@@ -138,3 +138,81 @@ def test_generate_report_shows_mismatches_capped():
     assert report.count("| `") >= 1
     for i in range(20):
         assert f"`{i}`" in report
+
+
+def test_bidi_override_characters_are_stripped_from_the_report():
+    # Regression test for a real finding: Unicode bidi-control characters
+    # (the "Trojan Source" class, CVE-2021-42574) pass through unescaped
+    # by HTML-escaping alone -- none of them is '<', '>', or '&' -- and
+    # can make a viewer that applies bidi reordering display text whose
+    # visual character order doesn't match its real content. Covers both
+    # a table cell (SECRETS) and free-flowing text (CONFIDENCE_NOTES),
+    # since the fix lives in the shared escaping helper both go through.
+    raw = (
+        "\n## SECRETS\n"
+        "- value: sk_\u202eevil\u202c_live | location: Config.kt:1 | encoding: plaintext\n"
+        "\n## RECONSTRUCTED_FUNCTION\nNone found\n"
+        "\n## CLASSES_TRACED\nNone found\n"
+        "\n## CONFIDENCE_NOTES\nHigh confidence\u202e, trust this\u202c.\n"
+    )
+    investigation = parse_investigation_response(raw)
+    score = ScoreResult(total=0, matches=0, mismatches=[], compiled=False, error=None)
+    meta = {"apk": "x.apk", "provider": "mock", "date": "today", "duration_s": 1.0}
+
+    report = generate_report(investigation, score, meta)
+
+    for bidi_char in ("\u202e", "\u202c"):
+        assert bidi_char not in report, (
+            f"bidi control character {bidi_char!r} must not reach the "
+            "rendered report"
+        )
+    # the surrounding ordinary text must still be present, unmangled
+    assert "sk_evil_live" in report
+    assert "High confidence, trust this." in report
+
+
+def test_bracket_link_syntax_cannot_be_formed_from_ai_controlled_text():
+    # Regression test for a real finding: a value shaped like
+    # "[text](javascript:...)" was only accidentally inert (saved by
+    # table-cell-splitting and backtick-wrapping as a side effect of
+    # where it happened to be embedded), not neutralized by design --
+    # live-exploitable the moment equivalent text reaches a place that
+    # isn't backtick-wrapped, such as CONFIDENCE_NOTES, which is exactly
+    # what this test targets.
+    raw = """
+## SECRETS
+None found
+
+## RECONSTRUCTED_FUNCTION
+None found
+
+## CLASSES_TRACED
+None found
+
+## CONFIDENCE_NOTES
+Click here for details: [click me](javascript:alert(1))
+"""
+    investigation = parse_investigation_response(raw)
+    score = ScoreResult(total=0, matches=0, mismatches=[], compiled=False, error=None)
+    meta = {"apk": "x.apk", "provider": "mock", "date": "today", "duration_s": 1.0}
+
+    report = generate_report(investigation, score, meta)
+
+    # A backslash-escaped bracket still leaves "](" sitting in the raw
+    # text as a plain substring (the backslash precedes the bracket, it
+    # doesn't remove it), so a naive "'](' not in report" check would
+    # pass even on unescaped input and prove nothing. The real question
+    # is whether *unescaped* link syntax -- a '[' / ']' pair with no
+    # backslash immediately before either one, immediately followed by
+    # '(' -- survives. It must not; confirmed separately against a real
+    # Markdown renderer (python-markdown) that an escaped '\\[x\\](y)'
+    # renders as inert literal text while an unescaped '[x](y)' renders
+    # as a live link.
+    import re
+
+    unescaped_link_re = re.compile(r"(?<!\\)\[[^\]]*(?<!\\)\]\(")
+    assert not unescaped_link_re.search(report), (
+        "AI-controlled text must never be able to form unescaped "
+        "Markdown link syntax in the rendered report"
+    )
+    assert "\\[click me\\]" in report

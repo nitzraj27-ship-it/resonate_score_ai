@@ -12,6 +12,23 @@ import html
 
 from .models import InvestigationResult
 
+# Unicode bidirectional-control characters implicated in "Trojan Source"
+# (CWE-838-adjacent text-spoofing class; CVE-2021-42574 is the original
+# disclosure in source-code contexts, and the same characters apply
+# equally to any rendered text). An independent security review found
+# these pass straight through unescaped: HTML-escaping alone never
+# touches them, since none is '<', '>', or '&', yet a viewer that applies
+# bidi reordering can use them to make displayed text show something
+# other than its real character order -- with no markup of any kind
+# needed. They carry no legitimate meaning anywhere in this tool's
+# output (secrets, reconstructed Kotlin, English labels), so they are
+# stripped outright rather than escaped.
+_BIDI_CONTROL_CHARS = (
+    "\u202a\u202b\u202c\u202d\u202e"  # LRE RLE PDF LRO RLO
+    "\u2066\u2067\u2068\u2069"  # LRI RLI FSI PDI
+)
+_BIDI_STRIP_TABLE = str.maketrans("", "", _BIDI_CONTROL_CHARS)
+
 
 def _escape_cell(value: str) -> str:
     """Make arbitrary (AI-controlled) text safe to embed in a Markdown
@@ -25,8 +42,20 @@ def _escape_cell(value: str) -> str:
     Escaping '|' (the table delimiter) was already done; this also
     HTML-escapes the content, so even if a backtick breaks the code span,
     there is no live HTML/markup left to render, only inert escaped text.
+
+    Also strips Unicode bidi-control characters (see _BIDI_CONTROL_CHARS
+    above) and backslash-escapes '[' / ']' so AI-controlled text can
+    never form a Markdown link. The same review found a value shaped like
+    "[text](javascript:...)" was only accidentally inert today -- saved
+    by table-cell-splitting and backtick-wrapping as a side effect of
+    where it happens to be embedded, not by any deliberate escaping -- and
+    is live-exploitable the moment equivalent text reaches a place that
+    doesn't backtick-wrap it, such as the confidence-notes section, which
+    is fixed to route through this same function below.
     """
+    value = value.translate(_BIDI_STRIP_TABLE)
     value = value.replace("|", "\\|")
+    value = value.replace("[", "\\[").replace("]", "\\]")
     return html.escape(value, quote=False)
 
 
@@ -134,11 +163,18 @@ def _confidence_notes(investigation: InvestigationResult) -> str:
     report. `investigation.confidence_notes` is now parsed once, the same
     way every other section is, in parser.py; this function just renders
     it (still escaped, since it's AI-controlled free text).
+
+    Routed through the shared `escape_markdown_text` (rather than calling
+    `html.escape` directly, as this used to) so free-text confidence
+    notes get the same bidi-stripping and link-neutralizing treatment as
+    every table cell -- this field is rendered unwrapped by backticks, so
+    it was the one place those protections were missing in practice, not
+    just in theory.
     """
     notes = investigation.confidence_notes
     if not notes:
         return "_No confidence notes available._\n"
-    return html.escape(notes, quote=False) + "\n"
+    return escape_markdown_text(notes) + "\n"
 
 
 def generate_report(investigation: InvestigationResult, score, meta: dict) -> str:

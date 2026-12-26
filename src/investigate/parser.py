@@ -11,9 +11,22 @@ from .models import InvestigationError, InvestigationResult, Secret, TracedClass
 _SECTION_NAMES = ["SECRETS", "RECONSTRUCTED_FUNCTION", "CLASSES_TRACED", "CONFIDENCE_NOTES"]
 
 # Matches a header line like "## SECRETS", "# Secrets", "SECRETS:", tolerant
-# of leading '#'s, case, and trailing colon/whitespace.
+# of leading '#'s, case, and trailing colon/whitespace. Also tolerates:
+# up to 6 '#'s (the real ATX max, not just 0-3), an optional leading '>'
+# (blockquote-prefixed heading), an optional trailing run of '#'s (closed
+# ATX heading, e.g. "## SECRETS ##"), and a trailing '.' as an alternative
+# to ':'. An independent review swept plausible model-formatting variants
+# and found several of these (a 4th-level heading, a blockquote prefix, a
+# closed heading, trailing-period-instead-of-colon) were previously
+# invisible as headers -- the section silently vanished into unparsed
+# prose with no error, which for RECONSTRUCTED_FUNCTION/SECRETS means a
+# genuine finding disappears from the report entirely. Deliberately NOT
+# widened to tolerate bullet/numbered-list-wrapped headers (e.g. "- ##
+# SECRETS" or "1. SECRETS") -- that was considered and rejected as too
+# permissive, risking false-positive header detection inside ordinary
+# prose that happens to start a line with a list marker.
 _HEADER_RE = re.compile(
-    r"^[ \t]*#{0,3}[ \t]*(" + "|".join(_SECTION_NAMES) + r")[ \t]*:?[ \t]*$",
+    r"^[ \t]*>?[ \t]*#{0,6}[ \t]*(" + "|".join(_SECTION_NAMES) + r")[ \t]*#{0,6}[ \t]*[:.]?[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -80,12 +93,23 @@ def _merge_list_section(bodies: list[str]) -> str:
 def _merge_scalar_section(bodies: list[str]) -> str:
     """For singular sections (RECONSTRUCTED_FUNCTION, CONFIDENCE_NOTES):
     concatenating doesn't make sense (e.g. two code blocks), so this
-    prefers the first substantive occurrence, falling back to the very
-    first occurrence if every one of them is empty/"None found".
+    prefers the LAST substantive occurrence, falling back to the first
+    occurrence if every one of them is empty/"None found".
+
+    Last, not first: an independent review found that preferring the
+    first occurrence lets an earlier "decoy" section -- text in the AI's
+    own narrative crafted (by adversarial app content under investigation,
+    exactly this project's own threat model) to resemble this section's
+    header -- silently beat the model's real, final, properly-labeled
+    answer, even when the model correctly identified the decoy as fake and
+    went on to produce the genuine answer afterward, exactly as the prompt
+    instructs. The model is always told to give its authoritative answer
+    last, so the last occurrence is both the most recent and the most
+    trustworthy one, not the first.
     """
     if not bodies:
         return ""
-    for b in bodies:
+    for b in reversed(bodies):
         if not _is_empty(b):
             return b
     return bodies[0]
@@ -104,6 +128,21 @@ def _parse_kv_bullets(section_text: str, keys: tuple[str, ...]) -> list[dict]:
     """
     if _is_empty(section_text):
         return []
+    # Split only on a '|' that's followed by one of the recognized keys and
+    # a ':' -- not on every bare '|'. An independent review found a secret
+    # value legitimately containing '|' (e.g. a pipe-delimited byte-list
+    # key like "51|4a|2c|19", an equally plausible model formatting choice
+    # since the prompt never specifies the sub-delimiter) used to be
+    # silently truncated at the first '|': the unconditional split produced
+    # fragments with no ':' in them, which were then silently dropped
+    # (nothing to the user said "value" was cut short), corrupting the one
+    # thing this tool's whole job is to report faithfully. The lookahead
+    # below only treats '|' as a field separator when what follows it
+    # actually looks like the start of the next key, so a '|' inside a
+    # value is left alone.
+    _split_re = re.compile(
+        r"\|(?=\s*(?:" + "|".join(re.escape(k) for k in keys) + r")\s*:)"
+    )
     results = []
     for raw_line in section_text.splitlines():
         line = raw_line.strip()
@@ -112,7 +151,7 @@ def _parse_kv_bullets(section_text: str, keys: tuple[str, ...]) -> list[dict]:
         line = re.sub(r"^[-*]\s*", "", line)
         if not line:
             continue
-        parts = [p.strip() for p in line.split("|")]
+        parts = [p.strip() for p in _split_re.split(line)]
         entry = {k: "" for k in keys}
         for part in parts:
             if ":" not in part:
