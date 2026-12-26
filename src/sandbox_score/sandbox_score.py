@@ -21,7 +21,6 @@ import importlib.util
 import inspect
 import itertools
 import os
-import resource
 import shutil
 import subprocess
 import sys
@@ -31,6 +30,25 @@ import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
+
+try:
+    import resource
+except ImportError:
+    # Windows has no `resource` module. A live test on a real Windows
+    # machine hit this as a hard ImportError at `import sandbox_score` time
+    # -- before this module's code could run at all. The run-step isolation
+    # this module builds (_drop_privileges_and_limit_resources, the
+    # unshare-based network namespace, the sandbox-user privilege drop) is
+    # all POSIX-specific by construction and was built/tested only against
+    # this sandbox's Linux environment; there's no equivalent wired up for
+    # Windows yet. `resource = None` lets the rest of this module import
+    # cleanly; the one call site that wires up
+    # _drop_privileges_and_limit_resources as a real preexec_fn checks for
+    # this and passes None instead on a platform without it, which is the
+    # one value subprocess accepts for preexec_fn everywhere (only a real
+    # callable raises on Windows) -- see that call site for what this means
+    # for isolation strength on this platform.
+    resource = None
 
 from . import docker_backend
 from ._io_limits import DEFAULT_MAX_OUTPUT_BYTES, bounded_communicate
@@ -747,7 +765,21 @@ def _execute_run_step(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            preexec_fn=_drop_privileges_and_limit_resources,
+            # None on a platform with no `resource` module (Windows): a
+            # *real* preexec_fn callable raises outright there
+            # ("preexec_fn is not supported on Windows platforms") before
+            # _drop_privileges_and_limit_resources's body -- all of it
+            # POSIX-only (resource.setrlimit, os.geteuid/setuid/setgid) --
+            # would ever run. This means Windows currently gets NO OS-level
+            # isolation on this run step at all (no rlimits, no privilege
+            # drop, and -- since _find_unshare() also returns None there --
+            # no network-namespace isolation either): this step runs
+            # AI-generated code as a bare subprocess on the host. That's a
+            # real, meaningful gap versus Linux/Mac, not a cosmetic one;
+            # flagged to the user rather than silently accepted.
+            preexec_fn=(
+                _drop_privileges_and_limit_resources if resource is not None else None
+            ),
             start_new_session=True,  # own process group, for group-kill on timeout
             env={
                 "PATH": "/usr/bin:/bin",

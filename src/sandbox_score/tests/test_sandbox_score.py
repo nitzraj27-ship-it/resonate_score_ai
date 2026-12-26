@@ -24,6 +24,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from sandbox_score import sandbox_score  # noqa: E402
 
+# NOT `import sandbox_score.sandbox_score as sandbox_score_module`: the
+# package and its submodule share the name `sandbox_score`, and
+# sandbox_score/__init__.py does `from .sandbox_score import sandbox_score`
+# -- which rebinds the *package's* `sandbox_score` attribute to the
+# function above, shadowing the submodule at that same attribute path.
+# `import a.b as c` resolves via attribute access on the already-imported
+# package `a`, so it would silently bind to that shadowed function instead
+# of the real submodule. sys.modules is keyed by the full dotted path and
+# isn't affected by that shadowing, so it reliably gives the real submodule
+# object instead.
+sandbox_score_module = sys.modules["sandbox_score.sandbox_score"]
+
 ORACLE_PATH = str(Path(__file__).resolve().parent / "oracle_example.py")
 INPUT_RANGE = range(-5, 6)
 
@@ -296,6 +308,35 @@ class BackendSelectionTests(unittest.TestCase):
         os.environ["SANDBOX_SCORE_BACKEND"] = "unshare"
         result = sandbox_score(self.GOOD_KT, ORACLE_PATH, INPUT_RANGE)
         self.assertTrue(result.compiled)
+        self.assertEqual(result.isolation, "unshare")
+
+    def test_unshare_backend_still_works_without_resource_module(self):
+        # Windows has no `resource` module at all -- a live test on a real
+        # Windows machine hit `ModuleNotFoundError: Standard library module
+        # 'resource' was not found` at `import sandbox_score` time, before
+        # any of this module's code could run, because it used to do a bare
+        # `import resource` unconditionally. Fixed with a try/except
+        # leaving `resource = None` on that platform, plus a platform guard
+        # at the one call site that wires up
+        # _drop_privileges_and_limit_resources as a real preexec_fn
+        # (passing a *real* callable there raises outright on Windows,
+        # before that function's own POSIX-only body would ever run).
+        #
+        # This can't fully simulate Windows (unshare/rlimits genuinely
+        # don't exist there, so Windows gets none of this isolation -- a
+        # real, documented gap, not just this test's concern), but it does
+        # prove the fallback path itself -- preexec_fn=None reaching a real
+        # subprocess.Popen call -- actually works end to end against real
+        # kotlinc/kotlin, not just that it type-checks.
+        os.environ["SANDBOX_SCORE_BACKEND"] = "unshare"
+        original_resource = sandbox_score_module.resource
+        sandbox_score_module.resource = None
+        try:
+            result = sandbox_score(self.GOOD_KT, ORACLE_PATH, INPUT_RANGE)
+        finally:
+            sandbox_score_module.resource = original_resource
+        self.assertTrue(result.compiled)
+        self.assertEqual(result.matches, result.total)
         self.assertEqual(result.isolation, "unshare")
 
     def test_forcing_docker_backend_fails_cleanly_when_unusable(self):

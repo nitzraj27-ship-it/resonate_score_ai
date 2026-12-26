@@ -16,10 +16,12 @@ from pathlib import Path
 
 import pytest
 
+import decompile_filter.core as core_module
 from decompile_filter.core import (
     DecompileError,
     _check_decompressed_size,
     _check_jadx_version,
+    _jadx_isolation_preexec_fn,
     _parse_jadx_version,
     _run_jadx,
     decompile_and_filter,
@@ -441,3 +443,20 @@ def test_filter_noise_packages_refuses_to_delete_outside_sources_dir_via_symlink
 
     assert outside_target.exists()
     assert outside_target.read_text() == "do not delete me"
+
+
+# --------------------------------------------------------------------------
+# Windows compatibility: `resource` doesn't exist there at all. A live test
+# on a real Windows machine hit `ModuleNotFoundError: Standard library
+# module 'resource' was not found` at `import decompile_filter` time --
+# before any code in this package could run -- because this module used to
+# do a bare `import resource` unconditionally. Fixed with a try/except that
+# leaves `resource = None` on that platform; this test simulates that by
+# monkeypatching the module's already-imported `resource` name, rather than
+# needing an actual Windows machine to exercise the fallback path.
+# --------------------------------------------------------------------------
+
+
+def test_jadx_isolation_preexec_fn_returns_none_without_resource_module(monkeypatch):
+    monkeypatch.setattr(core_module, "resource", None)
+    assert _jadx_isolation_preexec_fn(600) is None

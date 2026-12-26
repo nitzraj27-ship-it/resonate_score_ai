@@ -15,13 +15,29 @@ from __future__ import annotations
 
 import os
 import re
-import resource
 import shutil
 import subprocess
 import sys
 import zipfile
 from pathlib import Path
 from typing import Iterable, Optional
+
+try:
+    import resource
+except ImportError:
+    # Windows has no `resource` module at all. A live test on a real
+    # Windows machine hit this as a hard ImportError at `import
+    # decompile_filter` time -- before any code in this package could run,
+    # for every user on that platform. Caught, not designed around: the
+    # OS-level jadx isolation this module adds (_jadx_isolation_preexec_fn
+    # below) was built and tested only against this sandbox's Linux
+    # environment; Windows has no rlimit equivalent wired up here yet.
+    # `resource = None` lets the rest of this module import cleanly;
+    # _jadx_isolation_preexec_fn checks for this and returns None instead
+    # of a real preexec_fn when it's set, which is safe to pass to
+    # subprocess on every platform (only a *non-None* preexec_fn raises on
+    # Windows) -- jadx still runs, just without these OS-level limits.
+    resource = None
 
 from .noise_packages import DEFAULT_NOISE_PACKAGES
 
@@ -254,7 +270,16 @@ def _jadx_isolation_preexec_fn(cpu_limit_secs: int):
     cpu_limit_secs ties RLIMIT_CPU to the same jadx_timeout_seconds the
     caller already configures for the wall-clock subprocess timeout,
     rather than a second, separately-maintained magic number.
+
+    Returns None on a platform with no `resource` module (Windows): that's
+    the one value subprocess.Popen/run accepts for preexec_fn on every
+    platform, since passing any *real* callable there raises outright on
+    Windows ("preexec_fn is not supported on Windows platforms") before
+    this function's body would ever run. jadx still runs on Windows; it
+    just isn't rlimit-bounded there the way it is on Linux/Mac.
     """
+    if resource is None:
+        return None
 
     def _preexec():
         try:

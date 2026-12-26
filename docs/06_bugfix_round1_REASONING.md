@@ -726,3 +726,97 @@ verification of the jadx env-leak fix using a harder technique (a
 truncated, genuinely-corrupt zip that forces a real non-zero exit code,
 rather than the simpler garbage-content input used to first verify that
 fix, which jadx tolerates with a soft warning and exit 0).
+
+## Addendum 3: Windows compatibility (found during the user's own first test)
+
+The user started testing the CLI on their own Windows machine (the actual
+point of PR #8 -- real auth, real machine, per the earlier-agreed test
+plan) and hit an immediate crash:
+
+```
+ModuleNotFoundError: Standard library module 'resource' was not found
+```
+
+### 20. `import resource` at module level in two files, unconditional
+
+**Found by:** the user's own live run on Windows, not any review agent --
+none of the 4-agent review or anything before it ran on, or considered,
+Windows at all. `resource` is POSIX-only and does not exist on Windows in
+any form. Both `src/decompile_filter/core.py` and
+`src/sandbox_score/sandbox_score.py` did a bare `import resource` at the
+top of the file -- since `cli.py` imports both of these (transitively,
+through `decompile_and_filter`/`sandbox_score`), this crashed before a
+single line of this tool's own code could run, for every Windows user,
+unconditionally. Not a feature gap -- a total block.
+
+Fixed: both files now do
+```python
+try:
+    import resource
+except ImportError:
+    resource = None
+```
+so the rest of each module imports cleanly everywhere.
+
+### 21. A real (non-`None`) `preexec_fn` also raises outright on Windows
+
+Making the import succeed isn't sufficient by itself: both files pass a
+POSIX-only *callable* as `subprocess`'s `preexec_fn=` argument
+unconditionally, and passing any non-`None` value there raises
+`ValueError: preexec_fn is not supported on Windows platforms` before the
+callable's own body (all POSIX-only: `resource.setrlimit`,
+`os.geteuid`/`setuid`/`setgid`) would ever run.
+
+Fixed:
+- `decompile_filter.core._jadx_isolation_preexec_fn()` now returns `None`
+  outright when `resource is None`, instead of building a real closure.
+- `sandbox_score.sandbox_score`'s one call site (the unshare-fallback run
+  step) now passes
+  `preexec_fn=(_drop_privileges_and_limit_resources if resource is not None else None)`
+  instead of the bare function reference.
+
+`None` is the one value `preexec_fn` accepts on every platform, so both
+fixes are platform-safe without touching the POSIX-only function bodies
+themselves.
+
+### What this means for isolation strength on Windows -- an honest gap, not just a crash fix
+
+Making the tool *run* on Windows is not the same as giving Windows the
+same sandboxing Linux gets. On Windows today:
+- jadx runs with no rlimit bounds at all (no CPU/memory/file-size caps on
+  the jadx subprocess itself -- the aggregate-decompressed-size check and
+  version/CVE gating, both pure Python, are unaffected and still apply).
+- The Kotlin compile-and-run step gets **no OS-level isolation
+  whatsoever**: no network-namespace isolation (`_find_unshare()` also
+  returns `None` on Windows, since `unshare` doesn't exist there either),
+  no rlimits, no privilege drop to an unprivileged sandbox user. It runs
+  as a bare subprocess on the host, under the invoking user's own account.
+
+This is a real, meaningful difference from Linux/Mac, not a cosmetic one
+-- directly relevant to the user's own "secure env" goal for this round of
+testing. It was surfaced to the user directly (not just logged here) along
+with the practical alternative: running the CLI inside WSL2 (a real Linux
+environment, built into Windows) gets the actual `unshare`/rlimit-based
+isolation this tool was designed and tested against, rather than the
+bare-subprocess fallback native Windows gets today. Building out a
+Windows-native equivalent of that isolation (Job Objects for resource
+limits, `runas`/a restricted token for privilege drop, WFP or a loopback-
+only interface for network isolation) is a real, distinct piece of work,
+not attempted here -- flagged, not fixed.
+
+### Verification
+
+New regression tests added for both fixes, run against the real code (not
+just mocked): `test_jadx_isolation_preexec_fn_returns_none_without_resource_module`
+monkeypatches `decompile_filter.core.resource` to `None` and confirms the
+preexec-fn builder returns `None`; `test_unshare_backend_still_works_without_resource_module`
+does the same to `sandbox_score.sandbox_score`'s `resource` global and
+confirms a real kotlinc compile-and-run still completes successfully
+end-to-end through the unshare-fallback code path with `preexec_fn=None`
+-- proving the fallback actually works against a real subprocess call, not
+just that it type-checks. Full suite: **114/114 passing** (up from
+112/112), still on this sandbox's Linux environment -- neither of these
+tests can fully simulate Windows itself (genuinely missing `unshare`/
+rlimits there is a real environment difference, not something a monkeypatch
+on Linux can stand in for), but they do prove the crash is gone and the
+fallback path is sound.
