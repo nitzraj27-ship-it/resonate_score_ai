@@ -669,6 +669,13 @@ under the cap is unaffected.
 
 ## What's still deliberately NOT fixed (judgment calls for the user)
 
+> **Status: DEFERRED.** Explicitly held back pending the user's own
+> hands-on test of the CLI (real `claude-code` provider, own machine, own
+> APK/oracle -- see PR #8 for the branch this applies to). None of the
+> three items below should be started until the user gives an explicit
+> go-ahead after that test; this is a standing instruction, not a
+> one-time note.
+
 Three items came up during this review that are genuine judgment calls,
 not clear-cut fixes, and are being surfaced for explicit sign-off rather
 than applied silently:
@@ -691,12 +698,21 @@ than applied silently:
   reusing this project's own Docker hardening (read-only root, tmpfs
   scratch, pids-limit/memory, non-root) with the network leg replaced by
   a proxy-allowlist instead of `--network none` -- is not.
-- **Building out `ClaudeApiProvider` for real.** Still a documented stub.
-  The investigate+providers agent's own recommendation: build this one
-  out first if any (most portfolio-relevant, and the only stub where the
-  API-key-handling question actually bites), `CodexProvider` only if time
-  allows (near-copy of working code), `LocalProvider` correctly left as
-  a documented extension point.
+- **Building out the non-`claude-code` providers for real.** `--provider
+  codex`, `--provider claude-api`, and `--provider local:<model>` are all
+  still documented stubs today -- each one's `run()` raises
+  `NotImplementedError`, which the CLI reports cleanly as a "Pipeline
+  stopped" result (exit code 3), not a crash, but none of the three
+  produces an actual score. Only `--provider claude-code` (the real
+  `claude` CLI, shelled out to with `--restricted --tools
+  Read,Grep,Glob`) is wired up end to end today. The investigate+providers
+  agent's own recommendation, if/when the user signals to proceed:
+  `ClaudeApiProvider` first (most portfolio-relevant, and the only stub
+  where the API-key-handling question actually bites), `CodexProvider`
+  only if time allows (near-copy of the working `claude-code` provider),
+  `LocalProvider` correctly left as a documented extension point given
+  the contract's own note that most local models can't reliably drive
+  file-search tools.
 
 ## Verification (this addendum)
 
