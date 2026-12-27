@@ -114,6 +114,25 @@ def bounded_communicate(
         timed_out = False
     except subprocess.TimeoutExpired:
         timed_out = True
+        # Kill immediately, symmetric with the byte-cap path above (which
+        # already calls proc.kill() the instant it detects an overrun,
+        # inside the reader thread itself). A live review found this
+        # branch used to NOT kill here at all, leaving it to the *caller*
+        # to do so only after bounded_communicate() returns -- and until
+        # killed, each reader thread below can block for its full
+        # _JOIN_GRACE_SECS if a (grand)child keeps the stdout/stderr pipe
+        # open, measured live to roughly double the configured timeout
+        # end to end (e.g. 10s configured -> ~20s actual) before this
+        # function even returned to let the caller's own kill happen.
+        # Killing here lets the pipes close immediately, so the joins
+        # below finish promptly instead of each waiting out their grace
+        # period. Callers' own process-group/container-level cleanup
+        # still runs afterward for any descendants this single kill
+        # doesn't reach -- that's unchanged and still needed.
+        try:
+            proc.kill()
+        except Exception:
+            pass
 
     stdout_thread.join(timeout=_JOIN_GRACE_SECS)
     stderr_thread.join(timeout=_JOIN_GRACE_SECS)
